@@ -177,8 +177,8 @@ threshold of several Mbps lets most of them through. Measure your own clients fi
 - `max_bans_per_tick` decides how fast a large attack is cut off: at 50 per tick,
   2000 sources take at least 40 ticks.
 - The server's own downloads (`apt`, `docker pull`, backups) are inbound traffic too
-  and easily exceed these limits. Whitelist those hosts, or stop the service while
-  downloading.
+  and easily exceed these limits. Whitelist those hosts, or
+  [pause the filter](#stop--uninstall-from-an-interface) while downloading.
 
 Milder profile, for services whose clients send a lot — global threshold 10 Mbps, ban
 IPs from 5 Mbps:
@@ -449,6 +449,23 @@ Stop:
 
 ```bash
 sudo systemctl stop xdp-rate-limit@eth0
+```
+
+This detaches XDP and clears all active bans, so the server is **unprotected** until the
+service is started again. Other services keep running.
+
+Start again and check that it is up:
+
+```bash
+sudo systemctl start xdp-rate-limit@eth0
+systemctl is-active xdp-rate-limit@eth0
+```
+
+To keep large downloads from being banned, pause the filter around them. With `;` the
+filter comes back even if the download fails:
+
+```bash
+sudo systemctl stop xdp-rate-limit@eth0; docker compose pull; sudo systemctl start xdp-rate-limit@eth0
 ```
 
 Disable autostart:
