@@ -129,3 +129,6 @@ if you edit the packet path.
   is [etc/config.json](etc/config.json). Whitelist entries accept `IP` or `CIDR`.
 - README.md (English) and README.ru.md (Russian) are kept in sync — update both
   when documenting user-facing behavior.
+- Russian documentation uses formal wording without imperatives or addressing the
+  reader: "рекомендуется", "следует", infinitives or nouns ("фильтр рекомендуется
+  приостанавливать", not "приостановите фильтр").
