@@ -43,6 +43,9 @@ BPF_MAP_LOOKUP_BATCH = 24  # bulk key+value dump; kernel >= 5.6. Falls back if a
 
 BPF_ANY = 0
 
+# Kernel-internal errno that bpf(2) leaks to userspace; Python's errno lacks it.
+ENOTSUPP = 524
+
 LOG = logging.getLogger("xdp-rate-limit")
 
 
@@ -240,7 +243,7 @@ class BpfMap:
                 return
             except OSError as e:
                 # EINVAL/ENOTSUPP => kernel lacks batch ops; degrade permanently.
-                if e.errno in (errno.EINVAL, errno.ENOTSUPP, errno.EOPNOTSUPP):
+                if e.errno in (errno.EINVAL, ENOTSUPP, errno.EOPNOTSUPP):
                     LOG.warning(
                         "BPF_MAP_LOOKUP_BATCH unavailable for %s (%s); "
                         "falling back to per-key iteration",
