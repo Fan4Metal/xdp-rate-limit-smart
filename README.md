@@ -26,6 +26,7 @@ IPv6 is passed through without filtering in this version — see
 - [Stop & uninstall from an interface](#stop--uninstall-from-an-interface)
 - [Build from source](#build-from-source)
 - [Important notes](#important-notes)
+- [Protecting SSH](#protecting-ssh)
 - [Limitations & threat model](#limitations--threat-model)
 - [Accounting of banned traffic](#accounting-of-banned-traffic)
 - [Further reading](#further-reading)
@@ -138,7 +139,7 @@ sudo nano /etc/xdp-rate-limit/config.json
 ```
 
 Recommended for a game server or any service with many light clients — global
-threshold 3 Mbps, ban IPs from 0.25 Mbps or 300 pps:
+threshold 3 Mbps, ban IPs from 0.25 Mbps or 350 pps:
 
 ```json
 {
@@ -149,7 +150,7 @@ threshold 3 Mbps, ban IPs from 0.25 Mbps or 300 pps:
   "global_pps_limit": 0,
 
   "smart_ban_min_mbps": 0.25,
-  "smart_ban_min_pps": 300,
+  "smart_ban_min_pps": 350,
 
   "per_ip_mbps_limit": 0,
   "per_ip_pps_limit": 0,
@@ -172,7 +173,7 @@ distributed attacks, where thousands of sources send only 0.3–1 Mbps each and 
 threshold of several Mbps lets most of them through. Measure your own clients first
 (see [Choosing values](#choosing-values)) and keep in mind:
 
-- Several clients behind one IP (NAT) add up: with a 300 pps gate, three such clients
+- Several clients behind one IP (NAT) add up: with a 350 pps gate, three such clients
   can be banned while the global gate is open.
 - `max_bans_per_tick` decides how fast a large attack is cut off: at 50 per tick,
   2000 sources take at least 40 ticks.
@@ -514,6 +515,78 @@ The BPF object and loader build on Linux only; `make pycheck` runs anywhere with
    [Accounting of banned traffic](#accounting-of-banned-traffic).
 5. With `ban_seconds = 0`, a ban is permanent until its map entry is removed or
    the service is restarted/unloaded.
+
+## Protecting SSH
+
+This filter does not protect SSH from connection floods: every source sends only a few
+packets and stays far below the per-IP thresholds, while `sshd` starts a process for each
+connection. A flood of only tens of Mbps on port 22 can therefore take all the CPU of a
+small VPS and lock the administrator out. Typical signs are many `sshd: [accepted]`
+processes and `Exceeded MaxStartups` on login.
+
+**1. Allow key-based login only.** Key login must already work. The file is
+`/etc/ssh/sshd_config.d/10-keys-only.conf`:
+
+```
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+LoginGraceTime 20
+```
+
+```bash
+sudo sshd -t && sudo systemctl reload ssh
+```
+
+**2. Open port 22 to trusted addresses only.** Rules in the `raw` table drop foreign
+packets before conntrack and `sshd`. The file is `/etc/systemd/system/ssh-allowlist.service`
+(replace the interface, the port if it differs, and both addresses):
+
+```ini
+[Unit]
+Description=Allow SSH from trusted addresses only
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/iptables -w -t raw -N SSH-ALLOW
+ExecStart=/usr/sbin/iptables -w -t raw -A SSH-ALLOW -s YOUR_SSH_IP -j ACCEPT
+ExecStart=/usr/sbin/iptables -w -t raw -A SSH-ALLOW -s SECOND_SSH_IP -j ACCEPT
+ExecStart=/usr/sbin/iptables -w -t raw -A SSH-ALLOW -j DROP
+ExecStart=/usr/sbin/iptables -w -t raw -I PREROUTING -i eth0 -p tcp --dport 22 -j SSH-ALLOW
+ExecStopPost=-/usr/sbin/iptables -w -t raw -D PREROUTING -i eth0 -p tcp --dport 22 -j SSH-ALLOW
+ExecStopPost=-/usr/sbin/iptables -w -t raw -F SSH-ALLOW
+ExecStopPost=-/usr/sbin/iptables -w -t raw -X SSH-ALLOW
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Enable it with an automatic rollback, so that a mistake does not lock you out:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemd-run --on-active=5min --unit=ssh-rollback systemctl disable --now ssh-allowlist
+sudo systemctl enable --now ssh-allowlist
+```
+
+Then open a **new** SSH connection without closing the current one. If it works, cancel the
+rollback; the second command shows the packet counters:
+
+```bash
+sudo systemctl stop ssh-rollback.timer
+sudo iptables -t raw -L SSH-ALLOW -v -n
+```
+
+Keep in mind:
+
+- Make sure the provider's console (VNC) works and the root password is known: if all the
+  listed addresses change, it is the only way in.
+- If an address is invalid, the service fails to start and port 22 stays open to everyone.
+- To change the addresses, edit the file, then run `sudo systemctl daemon-reload` and
+  `sudo systemctl restart ssh-allowlist`.
+- These rules cover IPv4 only. If the server has a public IPv6 address, port 22 needs
+  similar `ip6tables` rules.
+- Add the same addresses to the filter's [`whitelist`](#configuration).
 
 ## Limitations & threat model
 

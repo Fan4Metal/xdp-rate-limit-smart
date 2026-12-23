@@ -26,6 +26,7 @@ IPv6 в этой версии пропускается без фильтраци
 - [Остановка и удаление с интерфейса](#остановка-и-удаление-с-интерфейса)
 - [Сборка из исходников](#сборка-из-исходников)
 - [Важные замечания](#важные-замечания)
+- [Защита SSH](#защита-ssh)
 - [Ограничения и модель угроз](#ограничения-и-модель-угроз)
 - [Учёт забаненного трафика](#учёт-забаненного-трафика)
 - [Дополнительные материалы](#дополнительные-материалы)
@@ -138,7 +139,7 @@ sudo nano /etc/xdp-rate-limit/config.json
 ```
 
 Рекомендуется для игрового сервера и любого сервиса с множеством лёгких клиентов —
-общий порог 3 Мбит/с, банить IP от 0.25 Мбит/с или 300 pps:
+общий порог 3 Мбит/с, банить IP от 0.25 Мбит/с или 350 pps:
 
 ```json
 {
@@ -149,7 +150,7 @@ sudo nano /etc/xdp-rate-limit/config.json
   "global_pps_limit": 0,
 
   "smart_ban_min_mbps": 0.25,
-  "smart_ban_min_pps": 300,
+  "smart_ban_min_pps": 350,
 
   "per_ip_mbps_limit": 0,
   "per_ip_pps_limit": 0,
@@ -173,7 +174,7 @@ sudo nano /etc/xdp-rate-limit/config.json
 измерить трафик собственных клиентов (см. [Как подобрать значения](#как-подобрать-значения)).
 Следует учитывать:
 
-- Клиенты за одним IP (NAT) суммируются: при пороге 300 pps три таких клиента могут
+- Клиенты за одним IP (NAT) суммируются: при пороге 350 pps три таких клиента могут
   попасть под бан, пока открыт глобальный шлюз.
 - От `max_bans_per_tick` зависит, как быстро отсекается крупная атака: при 50 за тик на
   2000 источников уйдёт не меньше 40 тиков.
@@ -519,6 +520,79 @@ BPF-объект и loader собираются только на Linux; `make p
    [Учёт забаненного трафика](#учёт-забаненного-трафика).
 5. При `ban_seconds = 0` бан будет постоянным, пока запись есть в map или сервис
    не перезапущен/не выгружен.
+
+## Защита SSH
+
+От потока подключений к SSH фильтр не защищает: каждый источник шлёт лишь несколько пакетов
+и остаётся намного ниже порогов на IP, а `sshd` запускает процесс на каждое подключение.
+Поэтому атака на порт 22 всего в десятки Мбит/с способна занять весь CPU небольшого VPS и
+лишить администратора доступа. Характерные признаки — множество процессов
+`sshd: [accepted]` и ошибка `Exceeded MaxStartups` при входе.
+
+**1. Вход только по ключу.** Вход по ключу должен быть настроен заранее. Файл
+`/etc/ssh/sshd_config.d/10-keys-only.conf`:
+
+```
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+LoginGraceTime 20
+```
+
+```bash
+sudo sshd -t && sudo systemctl reload ssh
+```
+
+**2. Доступ к порту 22 только с доверенных адресов.** Правила в таблице `raw` отбрасывают
+чужие пакеты до conntrack и `sshd`. Файл `/etc/systemd/system/ssh-allowlist.service`
+(необходимо указать свой интерфейс, оба адреса и порт, если он отличается):
+
+```ini
+[Unit]
+Description=Allow SSH from trusted addresses only
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/iptables -w -t raw -N SSH-ALLOW
+ExecStart=/usr/sbin/iptables -w -t raw -A SSH-ALLOW -s YOUR_SSH_IP -j ACCEPT
+ExecStart=/usr/sbin/iptables -w -t raw -A SSH-ALLOW -s SECOND_SSH_IP -j ACCEPT
+ExecStart=/usr/sbin/iptables -w -t raw -A SSH-ALLOW -j DROP
+ExecStart=/usr/sbin/iptables -w -t raw -I PREROUTING -i eth0 -p tcp --dport 22 -j SSH-ALLOW
+ExecStopPost=-/usr/sbin/iptables -w -t raw -D PREROUTING -i eth0 -p tcp --dport 22 -j SSH-ALLOW
+ExecStopPost=-/usr/sbin/iptables -w -t raw -F SSH-ALLOW
+ExecStopPost=-/usr/sbin/iptables -w -t raw -X SSH-ALLOW
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Включать службу рекомендуется с автоматической отменой, чтобы ошибка не привела к потере
+доступа:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemd-run --on-active=5min --unit=ssh-rollback systemctl disable --now ssh-allowlist
+sudo systemctl enable --now ssh-allowlist
+```
+
+Затем следует открыть **новое** SSH-подключение, не закрывая текущее. Если вход выполнен,
+отмену необходимо снять; вторая команда показывает счётчики пакетов:
+
+```bash
+sudo systemctl stop ssh-rollback.timer
+sudo iptables -t raw -L SSH-ALLOW -v -n
+```
+
+Следует учитывать:
+
+- Необходимо заранее убедиться, что консоль хостера (VNC) работает и пароль root известен:
+  при смене всех указанных адресов это единственный способ входа.
+- При ошибке в адресе служба не запускается, и порт 22 остаётся открытым для всех.
+- Для смены адресов следует изменить файл и выполнить `sudo systemctl daemon-reload` и
+  `sudo systemctl restart ssh-allowlist`.
+- Правила действуют только для IPv4. Если у сервера есть публичный IPv6-адрес, для порта 22
+  нужны аналогичные правила `ip6tables`.
+- Те же адреса следует добавить в [`whitelist`](#настройка) фильтра.
 
 ## Ограничения и модель угроз
 
