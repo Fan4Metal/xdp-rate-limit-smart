@@ -318,8 +318,14 @@ BAN 1.2.3.4 for 300s: 3.214 Mbps, 4200 pps, reason=smart-global
 Periodic summary:
 
 ```text
-global=7.531Mbps/12000pps smart_exceeded=True active_bans=2 top=[1.2.3.4=3.21Mbps/4200pps]
+global=7.531Mbps/12000pps dropped=11.480Mbps/9000pps smart_exceeded=True active_bans=2 top=[1.2.3.4=3.21Mbps/4200pps]
 ```
+
+`global` is the IPv4 traffic that got through, `dropped` is what XDP discarded from
+banned IPs. Tools that read the interface counters (`btop`, `ip -s link`) usually
+show about the sum of the two, plus IPv6 and whitelisted traffic, which are in
+neither. `dropped=n/a` means the loaded BPF program predates this counter: re-run
+`install.sh` and restart the service.
 
 Under systemd the interface and the timestamp come from the journal prefix
 (`Jul 14 15:01:54 host xdp-rate-limit@eth0[3428]: INFO ...`), so the daemon does not
@@ -503,7 +509,8 @@ real sources. What it does **not** do:
 Active blacklisted IPv4 sources are checked before updating `global_stats_map` and
 `stats_map`. Therefore packets that are already being dropped by XDP do not count
 toward `global_mbps_limit`, do not appear in the top-IP candidates for smart bans,
-and do not keep the smart mode triggered by themselves.
+and do not keep the smart mode triggered by themselves. They are counted separately,
+in `dropped_stats_map`, only to be shown as `dropped=` in the [log summary](#logs).
 
 The whitelist is still checked first, so whitelisted admin addresses bypass both
 the blacklist and accounting.

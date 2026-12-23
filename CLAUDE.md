@@ -54,10 +54,11 @@ systemd xdp-rate-limit@IFACE.service
 
 - **[src/xdp_rate_limit.bpf.c](src/xdp_rate_limit.bpf.c)** — the eBPF/XDP program
   (`xdp_rate_limiter`). Per packet, in order: parse eth (incl. up to 2 VLAN tags),
-  IPv4 only; **whitelist** (LPM trie) → PASS; **blacklist** (hash) → DROP;
-  otherwise bump per-CPU global and per-source counters, PASS. Four maps:
+  IPv4 only; **whitelist** (LPM trie) → PASS; **blacklist** (hash) → bump
+  the dropped counter, DROP; otherwise bump per-CPU global and per-source counters,
+  PASS. Five maps:
   `stats_map` (LRU per-CPU hash, keyed by network-order IPv4), `global_stats_map`
-  (per-CPU array), `blacklist_map` (hash, value = `expires_ns`), `whitelist_lpm_map`
+  and `dropped_stats_map` (per-CPU arrays; the latter is log-only), `blacklist_map` (hash, value = `expires_ns`), `whitelist_lpm_map`
   (LPM trie).
 
 - **[src/xdp_loader.c](src/xdp_loader.c)** — minimal libbpf loader. `load`/`unload`

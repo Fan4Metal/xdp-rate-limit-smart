@@ -383,16 +383,28 @@ class XdpRateDaemon:
 
         self.stats = BpfMap(pin_dir / "stats_map", 4, 16, percpu=True)
         self.global_stats = BpfMap(pin_dir / "global_stats_map", 4, 16, percpu=True)
+        self.dropped_stats = self.open_dropped_stats(pin_dir)
         self.blacklist = BpfMap(pin_dir / "blacklist_map", 4, 8)
         self.whitelist_lpm = BpfMap(pin_dir / "whitelist_lpm_map", 8, 1)
 
         self.prev_ip: Dict[bytes, Tuple[int, int]] = {}
         self.prev_global: Optional[Tuple[int, int]] = None
+        self.prev_dropped: Optional[Tuple[int, int]] = None
         self.prev_tick_ns: Optional[int] = None
         self.known_bans: Dict[bytes, int] = {}
         self.last_summary_ns = 0
         self.reload_config(force=True)
         self.load_existing_bans()
+
+    @staticmethod
+    def open_dropped_stats(pin_dir: Path) -> Optional[BpfMap]:
+        # The counter is informational, so a BPF object built before it existed
+        # (only the daemon was updated) must not keep the limiter from starting.
+        try:
+            return BpfMap(pin_dir / "dropped_stats_map", 4, 16, percpu=True)
+        except FileNotFoundError:
+            LOG.warning("dropped_stats_map not found; re-run install.sh to rebuild the BPF program and see dropped traffic")
+            return None
 
     @staticmethod
     def ip_key(ip: str) -> bytes:
@@ -570,18 +582,29 @@ class XdpRateDaemon:
         rates.sort(key=lambda r: (r.mbps, r.pps), reverse=True)
         return rates
 
-    def read_global_rate(self, elapsed_s: float) -> Tuple[float, float]:
-        raw = self.global_stats.lookup(struct.pack("<I", 0))
-        if raw is None:
+    def read_total(self, stats_map: BpfMap) -> Tuple[int, int]:
+        raw = stats_map.lookup(struct.pack("<I", 0))
+        return (0, 0) if raw is None else self.unpack_stats(raw)
+
+    @staticmethod
+    def total_rate(cur: Tuple[int, int], prev: Optional[Tuple[int, int]], elapsed_s: float) -> Tuple[float, float]:
+        if prev is None:
             return 0.0, 0.0
-        bytes_total, packets_total = self.unpack_stats(raw)
-        if self.prev_global is None:
-            self.prev_global = (bytes_total, packets_total)
-            return 0.0, 0.0
-        dbytes = max(0, bytes_total - self.prev_global[0])
-        dpkts = max(0, packets_total - self.prev_global[1])
-        self.prev_global = (bytes_total, packets_total)
+        dbytes = max(0, cur[0] - prev[0])
+        dpkts = max(0, cur[1] - prev[1])
         return (dbytes * 8.0) / 1_000_000.0 / elapsed_s, dpkts / elapsed_s
+
+    def read_global_rate(self, elapsed_s: float) -> Tuple[float, float]:
+        cur, prev = self.read_total(self.global_stats), self.prev_global
+        self.prev_global = cur
+        return self.total_rate(cur, prev, elapsed_s)
+
+    def read_dropped_rate(self, elapsed_s: float) -> Tuple[float, float]:
+        if self.dropped_stats is None:
+            return 0.0, 0.0
+        cur, prev = self.read_total(self.dropped_stats), self.prev_dropped
+        self.prev_dropped = cur
+        return self.total_rate(cur, prev, elapsed_s)
 
     @staticmethod
     def over(value: float, limit: float) -> bool:
@@ -599,6 +622,7 @@ class XdpRateDaemon:
         if self.prev_tick_ns is None:
             self.prev_tick_ns = now_ns
             self.read_global_rate(1.0)
+            self.read_dropped_rate(1.0)
             self.read_rates(1.0)
             return
 
@@ -608,6 +632,7 @@ class XdpRateDaemon:
         self.cleanup_expired_bans(now_ns)
 
         global_mbps, global_pps = self.read_global_rate(elapsed_s)
+        dropped_mbps, dropped_pps = self.read_dropped_rate(elapsed_s)
         rates = self.read_rates(elapsed_s)
 
         candidates: Dict[bytes, Tuple[Rate, str]] = {}
@@ -647,11 +672,13 @@ class XdpRateDaemon:
         if now_ns - self.last_summary_ns >= summary_interval * 1_000_000_000:
             self.last_summary_ns = now_ns
             top = ", ".join(f"{r.ip}={r.mbps:.2f}Mbps/{r.pps:.0f}pps" for r in rates[: self.config.log_top_n])
+            dropped = "n/a" if self.dropped_stats is None else f"{dropped_mbps:.3f}Mbps/{dropped_pps:.0f}pps"
             # The iface is in the syslog identifier (xdp-rate-limit@<iface>), not repeated here.
             LOG.info(
-                "global=%.3fMbps/%.0fpps smart_exceeded=%s active_bans=%d top=[%s]",
+                "global=%.3fMbps/%.0fpps dropped=%s smart_exceeded=%s active_bans=%d top=[%s]",
                 global_mbps,
                 global_pps,
+                dropped,
                 global_exceeded,
                 len(self.known_bans),
                 top,

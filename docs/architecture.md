@@ -40,6 +40,7 @@ flowchart TD
         direction LR
         stats[("stats_map")]
         gstats[("global_stats_map")]
+        dstats[("dropped_stats_map")]
         black[("blacklist_map")]
         white[("whitelist_lpm_map")]
     end
@@ -51,10 +52,12 @@ flowchart TD
 
     DP -- "writes" --> stats
     DP -- "writes" --> gstats
+    DP -- "writes" --> dstats
     white -- "reads" --> DP
     black -- "reads" --> DP
     stats -- "reads" --> CP
     gstats -- "reads" --> CP
+    dstats -- "reads" --> CP
     CP -- "ban writes" --> black
     CP -- "loads from config" --> white
 ```
@@ -77,25 +80,26 @@ in the hot path on every packet — expensive and hard to change. Instead:
 - The daemon samples those counters on a timer, computes **rates from deltas**,
   and applies human-tunable policy (thresholds, ban durations, whitelist).
 
-The only shared state is the four pinned maps. Neither side calls the other; they
+The only shared state is the five pinned maps. Neither side calls the other; they
 communicate entirely through map contents. This is why map **layout** (sizes and
 byte order) is a hard contract — see [Cross-component contracts](#cross-component-contracts).
 
 ## The BPF maps
 
-All four are declared in [`src/xdp_rate_limit.bpf.c`](../src/xdp_rate_limit.bpf.c)
+All five are declared in [`src/xdp_rate_limit.bpf.c`](../src/xdp_rate_limit.bpf.c)
 and pinned under `/sys/fs/bpf/xdp-rate-limit/<iface>/` by the loader.
 
 | Map | Type | Key | Value | Written by | Read by |
 | --- | --- | --- | --- | --- | --- |
 | `stats_map` | `LRU_PERCPU_HASH` (262144) | `u32` src IPv4, **network order** | `traffic_stats {u64 bytes, u64 packets}` | XDP | daemon |
 | `global_stats_map` | `PERCPU_ARRAY` (1) | `u32` index `0` | `traffic_stats` | XDP | daemon |
+| `dropped_stats_map` | `PERCPU_ARRAY` (1) | `u32` index `0` | `traffic_stats` | XDP | daemon |
 | `blacklist_map` | `HASH` (262144) | `u32` src IPv4, network order | `ban_value {u64 expires_ns}` | daemon | XDP |
 | `whitelist_lpm_map` | `LPM_TRIE` (4096) | `ipv4_lpm_key {u32 prefixlen, u32 addr}` | `u8` | daemon | XDP |
 
 Two design choices worth calling out:
 
-- **Per-CPU** (`stats_map`, `global_stats_map`): each CPU core bumps its own
+- **Per-CPU** (`stats_map`, `global_stats_map`, `dropped_stats_map`): each CPU core bumps its own
   private copy of the counter, so there is no cross-core cache-line bouncing and
   no need for atomic operations in the packet path. The daemon **sums across all
   CPUs** when it reads.
@@ -124,6 +128,7 @@ fixed decision sequence:
 4. Blacklist lookup:
    └─ hit AND (expires_ns == 0  OR  expires_ns > now) → XDP_DROP
       (expires_ns == 0 means a permanent ban; otherwise a monotonic-ns deadline)
+      dropped_stats_map[0].bytes  += frame_len ;  .packets += 1
 
 5. Accounting (only reached if the packet is going to PASS):
    ├─ global_stats_map[0].bytes   += frame_len ;  .packets += 1
@@ -136,7 +141,8 @@ fixed decision sequence:
 Two subtleties:
 
 - **Order matters — accounting comes after the blacklist check.** A packet that
-  is dropped is *not* counted. So already-banned attack traffic does not inflate
+  is dropped goes only to `dropped_stats_map`, which the daemon logs but never uses
+  for decisions. So already-banned attack traffic does not inflate
   the global total and does not appear in the top-talker list. This makes smart
   mode **self-correcting**: once the worst offenders are banned, their traffic
   stops counting, the interface total falls back under the global threshold, the
@@ -192,7 +198,7 @@ offers `lookup` / `update` / `delete` / `keys` / `items`.
 
 Startup (`XdpRateDaemon.__init__`):
 
-1. Open the four pinned maps, declaring each one's key/value sizes and whether it
+1. Open the five pinned maps, declaring each one's key/value sizes and whether it
    is per-CPU (this must match the C structs exactly).
 2. `reload_config(force=True)` — load `config.json` and push the whitelist into
    `whitelist_lpm_map`.
@@ -215,6 +221,7 @@ tick():
   elapsed_s = (now - prev_tick) monotonic
   cleanup_expired_bans(now)           # remove & log UNBAN for lapsed bans
   global_mbps, global_pps = read_global_rate(elapsed_s)
+  dropped_mbps, dropped_pps = read_dropped_rate(elapsed_s)   # log only
   rates = read_rates(elapsed_s)       # per-IP deltas → Mbps/PPS, sorted desc
   candidates = {}
   for r in rates:                     # RULE 1 — direct per-IP (always on)

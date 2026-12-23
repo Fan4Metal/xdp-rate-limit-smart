@@ -50,6 +50,15 @@ struct {
 } global_stats_map SEC(".maps");
 
 struct {
+    // Same layout as global_stats_map, but for packets dropped by the blacklist.
+    // Informational only: the daemon logs it and never bases a ban on it.
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, struct traffic_stats);
+} dropped_stats_map SEC(".maps");
+
+struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, 262144);
     __type(key, __u32);              // raw IPv4 address bytes, network order
@@ -117,21 +126,28 @@ int xdp_rate_limiter(struct xdp_md *ctx)
     if (wl)
         return XDP_PASS;
 
+    // Per-CPU maps: the pointer refers to this CPU's private slot, so plain
+    // increments are safe and cheaper than atomics.
+    __u64 pkt_len = data_end - data;
+    __u32 zero = 0;
+
     // Important: active bans are checked BEFORE accounting.
     // This way already-dropped attack traffic does not keep the smart global
     // threshold above the limit and does not pollute the top-IP list.
+    // Drops go to their own counter, never to global_stats_map/stats_map.
     struct ban_value *ban = bpf_map_lookup_elem(&blacklist_map, &src);
     if (ban) {
         __u64 now = bpf_ktime_get_ns();
-        if (ban->expires_ns == 0 || ban->expires_ns > now)
+        if (ban->expires_ns == 0 || ban->expires_ns > now) {
+            struct traffic_stats *dst = bpf_map_lookup_elem(&dropped_stats_map, &zero);
+            if (dst) {
+                dst->bytes += pkt_len;
+                dst->packets += 1;
+            }
             return XDP_DROP;
+        }
     }
 
-    __u64 pkt_len = data_end - data;
-
-    // Per-CPU maps: the pointer refers to this CPU's private slot, so plain
-    // increments are safe and cheaper than atomics.
-    __u32 zero = 0;
     struct traffic_stats *gst = bpf_map_lookup_elem(&global_stats_map, &zero);
     if (gst) {
         gst->bytes += pkt_len;
