@@ -371,7 +371,7 @@ class XdpRateDaemon:
         self.iface = iface
         self.config_path = config_path
         self.pin_dir = pin_dir
-        self.config_mtime = 0.0
+        self.config_mtime: Optional[float] = 0.0
         self.config = Config()
         self.stop = False
 
@@ -410,11 +410,25 @@ class XdpRateDaemon:
         return total_bytes, total_packets
 
     def reload_config(self, force: bool = False) -> None:
-        st = self.config_path.stat()
-        if not force and st.st_mtime == self.config_mtime:
+        # A broken config must not stop the limiter: on hot reload keep enforcing the
+        # last good one. At startup (force) there is nothing to keep, so fail loudly.
+        mtime: Optional[float] = None  # None = file could not be stat'ed
+        try:
+            mtime = self.config_path.stat().st_mtime
+            if not force and mtime == self.config_mtime:
+                return
+            config = Config.from_json(self.config_path)
+        except Exception as e:
+            if force:
+                raise
+            # Remember the failed state so it is logged once per edit, not every tick.
+            if mtime is None and self.config_mtime is None:
+                return
+            self.config_mtime = mtime
+            LOG.error("Config reload failed, keeping the previous config: %s: %s", type(e).__name__, e)
             return
-        self.config = Config.from_json(self.config_path)
-        self.config_mtime = st.st_mtime
+        self.config = config
+        self.config_mtime = mtime
         self.sync_whitelist()
         idle_every = self.config.idle_summary_log_interval_seconds
         if self.config.dry_run:

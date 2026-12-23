@@ -180,7 +180,7 @@ Milder profile — global threshold 10 Mbps, ban IPs from 5 Mbps:
 ```
 
 Before applying, check that the JSON is valid — otherwise the daemon keeps the
-old config and logs `tick failed`:
+old config and logs `Config reload failed`:
 
 ```bash
 python3 -m json.tool /etc/xdp-rate-limit/config.json >/dev/null && echo "JSON OK"

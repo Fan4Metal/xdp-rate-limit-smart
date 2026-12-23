@@ -180,7 +180,7 @@ sudo nano /etc/xdp-rate-limit/config.json
 ```
 
 Перед применением проверьте, что JSON валиден — иначе демон оставит старый конфиг
-и залогирует `tick failed`:
+и залогирует `Config reload failed`:
 
 ```bash
 python3 -m json.tool /etc/xdp-rate-limit/config.json >/dev/null && echo "JSON OK"
