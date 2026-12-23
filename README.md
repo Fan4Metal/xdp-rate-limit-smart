@@ -137,25 +137,26 @@ sudo systemctl restart xdp-rate-limit@eth0
 sudo nano /etc/xdp-rate-limit/config.json
 ```
 
-Aggressive profile — global threshold 5 Mbps, ban IPs from 2 Mbps:
+Recommended for a game server or any service with many light clients — global
+threshold 3 Mbps, ban IPs from 0.25 Mbps or 300 pps:
 
 ```json
 {
   "interval_seconds": 1.0,
 
   "smart_global_enabled": true,
-  "global_mbps_limit": 5.0,
+  "global_mbps_limit": 3.0,
   "global_pps_limit": 0,
 
-  "smart_ban_min_mbps": 2.0,
-  "smart_ban_min_pps": 0,
+  "smart_ban_min_mbps": 0.25,
+  "smart_ban_min_pps": 300,
 
   "per_ip_mbps_limit": 0,
   "per_ip_pps_limit": 0,
 
-  "ban_seconds": 300,
+  "ban_seconds": 3000,
   "extend_ban_on_repeat": true,
-  "max_bans_per_tick": 50,
+  "max_bans_per_tick": 1000,
 
   "whitelist": [
     "127.0.0.1",
@@ -166,7 +167,21 @@ Aggressive profile — global threshold 5 Mbps, ban IPs from 2 Mbps:
 }
 ```
 
-Milder profile — global threshold 10 Mbps, ban IPs from 5 Mbps:
+These values assume a normal client sends about 0.1 Mbps / 130 pps. They are aimed at
+distributed attacks, where thousands of sources send only 0.3–1 Mbps each and a
+threshold of several Mbps lets most of them through. Measure your own clients first
+(see [Choosing values](#choosing-values)) and keep in mind:
+
+- Several clients behind one IP (NAT) add up: with a 300 pps gate, three such clients
+  can be banned while the global gate is open.
+- `max_bans_per_tick` decides how fast a large attack is cut off: at 50 per tick,
+  2000 sources take at least 40 ticks.
+- The server's own downloads (`apt`, `docker pull`, backups) are inbound traffic too
+  and easily exceed these limits. Whitelist those hosts, or stop the service while
+  downloading.
+
+Milder profile, for services whose clients send a lot — global threshold 10 Mbps, ban
+IPs from 5 Mbps:
 
 ```json
 {
