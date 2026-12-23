@@ -281,9 +281,12 @@ class BpfMap:
             ret, err = _bpf_raw(BPF_MAP_LOOKUP_BATCH, attr)
             n = attr.count  # entries actually filled — valid even when ret < 0
 
+            # Copy each buffer once: .raw duplicates the whole buffer on every access.
+            keys_raw = keys_buf.raw
+            vals_raw = vals_buf.raw
             for i in range(n):
-                k = bytes(keys_buf.raw[i * self.key_size:(i + 1) * self.key_size])
-                v = bytes(vals_buf.raw[i * self.buf_size:(i + 1) * self.buf_size])
+                k = keys_raw[i * self.key_size:(i + 1) * self.key_size]
+                v = vals_raw[i * self.buf_size:(i + 1) * self.buf_size]
                 out.append((k, v))
                 if max_keys and len(out) >= max_keys:
                     return out
