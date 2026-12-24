@@ -28,6 +28,7 @@ import signal
 import socket
 import struct
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -347,6 +348,7 @@ class Config:
     idle_summary_log_interval_seconds: int = 300
     whitelist: Tuple[str, ...] = ("127.0.0.1",)
     dry_run: bool = False
+    monitor_gid: Optional[int] = None
 
     @staticmethod
     def from_json(path: Path) -> "Config":
@@ -359,6 +361,8 @@ class Config:
             if k == "whitelist":
                 v = tuple(v)
             setattr(c, k, v)
+        if c.monitor_gid is not None and (type(c.monitor_gid) is not int or not 0 <= c.monitor_gid < 2**32 - 1):
+            raise ValueError("monitor_gid must be a numeric group id or null")
         if c.interval_seconds <= 0:
             raise ValueError("interval_seconds must be > 0")
         if c.ban_seconds < 0:
@@ -393,6 +397,8 @@ class XdpRateDaemon:
         self.prev_tick_ns: Optional[int] = None
         self.known_bans: Dict[bytes, int] = {}
         self.last_summary_ns = 0
+        self.last_export_error = None
+        self.monitor_path: Optional[Path] = None
         self.reload_config(force=True)
         self.load_existing_bans()
 
@@ -616,6 +622,53 @@ class XdpRateDaemon:
     def rate_hits_smart_minimum(self, r: Rate) -> bool:
         return self.over(r.mbps, self.config.smart_ban_min_mbps) or self.over(r.pps, self.config.smart_ban_min_pps)
 
+    def remove_monitor(self) -> None:
+        if self.monitor_path is not None:
+            try:
+                self.monitor_path.unlink(missing_ok=True)
+            except OSError as error:
+                LOG.warning("Cannot remove monitor snapshot: %s", error)
+            self.monitor_path = None
+
+    def export_monitor(self, elapsed_s: float, rates: List[Rate], bans_done: int,
+                       passed: Tuple[float, float], dropped: Tuple[float, float],
+                       directory: Path = Path("/run/xdp-rate-monitor")) -> None:
+        # Reuse the sorted scan. Never make a slow reader or a failed export
+        # a prerequisite for applying bans. No listener in the privileged daemon.
+        gid = self.config.monitor_gid
+        if gid is None:
+            self.remove_monitor()
+            return
+        try:
+            snapshot = {
+                "version": 1, "time": time.time(), "interval": self.config.interval_seconds,
+                "elapsed": elapsed_s, "pass": passed,
+                "drop": dropped if self.dropped_stats is not None else None,
+                "dry_run": self.config.dry_run, "bans": len(self.known_bans),
+                "new_bans": bans_done, "active_sources": len(rates),
+                "scan_limited": len(self.prev_ip) >= self.config.max_scan_entries,
+                "sources": {r.ip: [round(r.mbps, 6), round(r.pps, 2)] for r in rates[:128]},
+                "tick_ms": (time.monotonic_ns() - self.prev_tick_ns) / 1e6,
+            }
+            directory.mkdir(mode=0o755, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=directory, delete=False) as out:
+                temp = Path(out.name)
+                try:
+                    out.write(json.dumps(snapshot, separators=(",", ":")).encode())
+                    out.flush()
+                    os.fchown(out.fileno(), -1, gid)
+                    os.fchmod(out.fileno(), 0o640)
+                    target = directory / (self.iface + ".json")
+                    os.replace(temp, target)
+                    self.monitor_path = target
+                finally:
+                    temp.unlink(missing_ok=True)
+            self.last_export_error = None
+        except OSError as error:
+            if self.last_export_error != error.errno:
+                LOG.warning("Monitor export failed: %s", error)
+                self.last_export_error = error.errno
+
     def tick(self) -> None:
         self.reload_config(force=False)
         now_ns = time.monotonic_ns()
@@ -657,6 +710,9 @@ class XdpRateDaemon:
             if self.ban(r, reason, now_ns):
                 bans_done += 1
 
+        self.export_monitor(elapsed_s, rates, bans_done, (global_mbps, global_pps),
+                            (dropped_mbps, dropped_pps))
+
         # Idle = the limiter has nothing to do: nobody banned, nobody worth banning,
         # global gate not crossed. The moment any of that changes we fall back to the
         # normal interval, and since the last summary is then long overdue, the first
@@ -692,6 +748,7 @@ class XdpRateDaemon:
             except Exception:
                 LOG.exception("tick failed")
             time.sleep(self.config.interval_seconds)
+        self.remove_monitor()
         LOG.info("Daemon stopped")
 
     def request_stop(self, *_args: object) -> None:

@@ -636,3 +636,21 @@ Background on the XDP and eBPF technology this project is built on:
   syscall this project's daemon calls directly (see [How it works](#how-it-works)).
 - [libbpf](https://github.com/libbpf/libbpf) — the loader library used by
   [`src/xdp_loader.c`](src/xdp_loader.c).
+
+## Optional local monitoring
+
+Set `"monitor_gid": 1000` in the active JSON config, replacing 1000 with a trusted
+reader group ID. The default `null` disables export. Use a dedicated group if that
+GID is shared. The daemon atomically publishes `/run/xdp-rate-monitor/IFACE.json`
+(mode 0640) after each rate calculation. This includes sensitive source addresses.
+Normal shutdown or disabling export removes the snapshot. Discard stale files after
+a crash. No socket, additional BPF map traversal or changes to ban policy.
+
+Version 1 includes Unix `time`, configured `interval`, actual `elapsed` seconds,
+`pass` and `drop` pairs [Mbps, PPS] for non-whitelisted IPv4. `drop: null` signals
+an old BPF object. `sources` contains the first 128 active PASS addresses by Mbps
+with the same rate pairs. `active_sources` counts usable deltas (new sources need
+two observations). `scan_limited` flags a possible scan cap. `tick_ms` measures
+daemon work through ban processing, excluding sleep and export. `bans` and
+`new_bans` include simulations when `dry_run` is set. Tests on Linux run with
+`python3 -m unittest discover -s tests`.
