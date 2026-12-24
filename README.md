@@ -102,6 +102,8 @@ The installer checks the configuration and fills in missing defaults. Existing
 limits, whitelist, reader group and explicit opt-out are preserved. Changes to
 the binaries, daemon, wrapper or unit restart the selected service automatically.
 Schedule upgrades outside attacks. Reinstalling identical files skips the restart.
+With several interfaces, run the installer for each one. It names those that still
+run the previous version.
 
 ```bash
 cd xdp-rate-limit-smart

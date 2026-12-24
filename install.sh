@@ -20,7 +20,7 @@ fi
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
-apt-get install -y clang llvm gcc make libbpf-dev libelf-dev zlib1g-dev iproute2 python3
+apt-get install -y clang llvm gcc make libbpf-dev libelf-dev zlib1g-dev iproute2 procps python3
 
 mkdir -p /usr/local/lib/xdp-rate-limit /usr/local/sbin /etc/xdp-rate-limit /sys/fs/bpf/xdp-rate-limit
 mountpoint -q /sys/fs/bpf || mount -t bpf bpf /sys/fs/bpf
@@ -54,12 +54,11 @@ gcc -O2 -g -Wall src/xdp_loader.c -o "$build/loader" -lbpf -lelf -lz
 SSH_CONNECTION=${SSH_CONNECTION:-}
 python3 -B -m src.install_config "${SSH_CONNECTION%% *}"
 
-changed=0
+files=()
 deploy() {
-  if ! cmp -s "$2" "$3"; then
-    install -m "$1" "$2" "$3"
-    changed=1
-  fi
+  # An identical file keeps its mtime, see stale().
+  cmp -s "$2" "$3" || install -m "$1" "$2" "$3"
+  files+=("$3")
 }
 deploy 0644 "$build/filter.o" /usr/local/lib/xdp-rate-limit/xdp_rate_limit.bpf.o
 deploy 0755 "$build/loader" /usr/local/sbin/xdp-rate-loader
@@ -67,15 +66,34 @@ deploy 0755 src/xdp_rate_daemon.py /usr/local/sbin/xdp-rate-daemon
 deploy 0755 src/xdp-rate-limit-wrapper /usr/local/sbin/xdp-rate-limit-wrapper
 deploy 0644 systemd/xdp-rate-limit@.service /etc/systemd/system/xdp-rate-limit@.service
 
+# Whether a running unit started before the newest installed file. All interfaces
+# share these files, so "this run replaced something" is not enough: a run for
+# another interface, or an interrupted one, may have replaced them earlier.
+stale() {
+  local pid age newest
+  pid=$(systemctl show -p MainPID --value "$1")
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+  age=$(ps -o etimes= -p "$pid") || return 1
+  newest=$(stat -c %Y "${files[@]}" | sort -n | tail -n 1)
+  (( newest > $(date +%s) - age ))
+}
+
 unit="xdp-rate-limit@${IFACE}.service"
 systemctl daemon-reload
 systemctl enable "$unit"
-if (( changed )) && systemctl is-active --quiet "$unit"; then
+if systemctl is-active --quiet "$unit" && stale "$unit"; then
   echo "Reloading updated filter. Dynamic bans will be cleared."
   systemctl restart "$unit"
 else
   systemctl start "$unit"
 fi
+
+while read -r other _; do
+  if [[ -n "$other" && "$other" != "$unit" ]] && stale "$other"; then
+    other=${other#xdp-rate-limit@}
+    echo "NOTE: ${other%.service} still runs the previous version. Update it with: sudo bash install.sh ${other%.service}"
+  fi
+done < <(systemctl list-units --plain --no-legend --state=active 'xdp-rate-limit@*.service')
 
 echo
 echo "Installed and started: xdp-rate-limit@${IFACE}.service"
