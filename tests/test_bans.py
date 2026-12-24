@@ -44,6 +44,8 @@ class BanRuleTests(unittest.TestCase):
         d.blacklist = FakeMap()
         d.known_bans = {}
         d.smart_streak = {}
+        d.ban_info = {}
+        d.serve_unban = lambda: None
         d.last_ban_sync_ns = d.last_summary_ns = 0
         d.prev_tick_ns = 1
         d.dropped_stats = None
@@ -65,6 +67,7 @@ class BanRuleTests(unittest.TestCase):
         self.assertEqual(self.tick(3.1, _1=.1, _2=2), [])
         self.assertEqual(self.tick(3.1, _1=2, _2=2), [])
         self.assertEqual(self.tick(3.1, _1=2, _2=2), ["192.0.2.2"])
+        self.assertEqual(self.daemon.ban_info[key("192.0.2.2")][1:], ("smart-global", 2, 0))
 
     def test_noisy_source_is_banned_when_gate_opens(self):
         for _ in range(5):

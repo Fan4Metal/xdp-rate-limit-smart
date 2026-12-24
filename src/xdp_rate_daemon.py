@@ -34,6 +34,7 @@ import sys
 import tempfile
 import time
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 from typing import Dict, Iterable, Iterator, List, Optional, Tuple
 
@@ -52,6 +53,7 @@ ENOTSUPP = 524
 
 PIN_BASE = Path("/sys/fs/bpf/xdp-rate-limit")
 BAN_SYNC_NS = 5 * 1_000_000_000
+MONITOR_DIR = Path("/run/xdp-rate-monitor")
 
 LOG = logging.getLogger("xdp-rate-limit")
 
@@ -363,6 +365,8 @@ class Config:
     # Group allowed to read the statistics snapshot, which contains source IPs.
     # None = no export.
     monitor_gid: Optional[int] = None
+    # Let that group remove bans through a local socket. It can do nothing else there.
+    monitor_unban: bool = False
 
     @staticmethod
     def from_json(path: Path) -> "Config":
@@ -377,6 +381,8 @@ class Config:
             setattr(c, k, v)
         if c.monitor_gid is not None and (type(c.monitor_gid) is not int or not 0 <= c.monitor_gid < 2**32 - 1):
             raise ValueError("monitor_gid must be a numeric group id or null")
+        if type(c.monitor_unban) is not bool:
+            raise ValueError("monitor_unban must be true or false")
         if c.interval_seconds <= 0:
             raise ValueError("interval_seconds must be > 0")
         if type(c.smart_ban_min_ticks) is not int or c.smart_ban_min_ticks < 1:
@@ -414,11 +420,16 @@ class XdpRateDaemon:
         self.prev_dropped: Optional[Tuple[int, int]] = None
         self.prev_tick_ns: Optional[int] = None
         self.known_bans: Dict[bytes, int] = {}
+        # When, why and at what rate: only for bans made by this process.
+        self.ban_info: Dict[bytes, Tuple[float, str, float, float]] = {}
         self.last_ban_sync_ns = 0
         self.smart_streak: Dict[bytes, int] = {}
         self.last_summary_ns = 0
         self.last_export_error = None
         self.monitor_path: Optional[Path] = None
+        self.control: Optional[socket.socket] = None
+        self.control_gid: Optional[int] = None
+        self.last_control_error = None
         self.reload_config(force=True)
         self.load_existing_bans()
 
@@ -535,8 +546,12 @@ class XdpRateDaemon:
         expired = [key for key, exp in self.known_bans.items() if exp and exp <= now_ns]
         for key in expired:
             self.blacklist.delete(key)
-            self.known_bans.pop(key, None)
+            self.forget_ban(key)
             LOG.info("UNBAN %s", self.key_to_ip(key))
+
+    def forget_ban(self, key: bytes) -> None:
+        self.known_bans.pop(key, None)
+        self.ban_info.pop(key, None)
 
     def forget_removed_bans(self, now_ns: int) -> None:
         # xdp-bans deletes map entries behind our back. Keep the number of active
@@ -547,7 +562,7 @@ class XdpRateDaemon:
         self.last_ban_sync_ns = now_ns
         present = {key for key, _ in self.blacklist.items()}
         for key in [key for key in self.known_bans if key not in present]:
-            del self.known_bans[key]
+            self.forget_ban(key)
             LOG.info("UNBAN %s (removed manually)", self.key_to_ip(key))
 
     def is_whitelisted_ip_key(self, key: bytes) -> bool:
@@ -585,6 +600,8 @@ class XdpRateDaemon:
                     )
                     return False
                 raise
+        if rate.key not in self.known_bans:
+            self.ban_info[rate.key] = (time.time(), reason, round(rate.mbps, 3), round(rate.pps))
         self.known_bans[rate.key] = expires_ns
 
         until = "permanent" if expires_ns == 0 else f"{self.config.ban_seconds}s"
@@ -662,11 +679,72 @@ class XdpRateDaemon:
                 LOG.warning("Cannot remove monitor snapshot: %s", error)
             self.monitor_path = None
 
+    def close_control(self, directory: Path = MONITOR_DIR) -> None:
+        if self.control is not None:
+            self.control.close()
+            self.control = None
+            (directory / (self.iface + ".sock")).unlink(missing_ok=True)
+
+    def serve_unban(self, directory: Path = MONITOR_DIR) -> None:
+        """Take "unban IP" requests of the monitoring group. Trouble here never stops a tick."""
+        gid = self.config.monitor_gid if self.config.monitor_unban else None
+        try:
+            if gid != self.control_gid:
+                self.close_control(directory)
+                self.control_gid = None
+            if gid is None:
+                return
+            if self.control is None:
+                directory.mkdir(mode=0o755, exist_ok=True)
+                path = directory / (self.iface + ".sock")
+                path.unlink(missing_ok=True)
+                control = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM | socket.SOCK_NONBLOCK)
+                try:
+                    control.bind(str(path))
+                    os.chown(path, -1, gid)
+                    os.chmod(path, 0o660)
+                except OSError:
+                    control.close()
+                    raise
+                self.control, self.control_gid = control, gid
+            # Bounded, so that a flood of requests cannot hold up the limiter.
+            for _ in range(64):
+                try:
+                    request = self.control.recv(64)
+                except BlockingIOError:
+                    break
+                self.handle_unban(request)
+            self.last_control_error = None
+        except OSError as error:
+            if self.last_control_error != error.errno:
+                LOG.warning("Unban requests are unavailable: %s", error)
+                self.last_control_error = error.errno
+
+    def handle_unban(self, request: bytes) -> None:
+        try:
+            command, ip = request.decode("ascii").split(" ")
+            key = ipaddress.IPv4Address(ip).packed
+        except ValueError:
+            return
+        if command == "unban" and key in self.known_bans:
+            self.blacklist.delete(key)
+            self.forget_ban(key)
+            LOG.info("UNBAN %s (requested by the monitoring panel)", ip)
+
+    def banned(self, now_ns: int, limit: int = 100) -> List[dict]:
+        """The latest bans, newest first, for the snapshot."""
+        now, result = time.time(), []
+        for key, expires_ns in islice(reversed(self.known_bans.items()), limit):
+            since, reason, mbps, pps = self.ban_info.get(key, (None,) * 4)
+            result.append({"ip": self.key_to_ip(key), "since": since, "reason": reason, "mbps": mbps, "pps": pps,
+                           "until": round(now + (expires_ns - now_ns) / 1e9, 1) if expires_ns else None})
+        return result
+
     def export_monitor(self, elapsed_s: float, rates: List[Rate], bans_done: int,
                        passed: Tuple[float, float], dropped: Tuple[float, float],
-                       directory: Path = Path("/run/xdp-rate-monitor")) -> None:
+                       directory: Path = MONITOR_DIR) -> None:
         # Reuse the sorted scan. Never make a slow reader or a failed export
-        # a prerequisite for applying bans. No listener in the privileged daemon.
+        # a prerequisite for applying bans.
         gid = self.config.monitor_gid
         if gid is None:
             self.remove_monitor()
@@ -677,6 +755,7 @@ class XdpRateDaemon:
                 "elapsed": elapsed_s, "pass": passed,
                 "drop": dropped if self.dropped_stats is not None else None,
                 "dry_run": self.config.dry_run, "bans": len(self.known_bans),
+                "banned": self.banned(time.monotonic_ns()), "unban": self.control is not None,
                 "new_bans": bans_done, "active_sources": len(rates),
                 "scan_limited": len(self.prev_ip) >= self.config.max_scan_entries,
                 "sources": {r.ip: [round(r.mbps, 6), round(r.pps, 2)] for r in rates[:128]},
@@ -716,6 +795,7 @@ class XdpRateDaemon:
 
         self.cleanup_expired_bans(now_ns)
         self.forget_removed_bans(now_ns)
+        self.serve_unban()
 
         global_mbps, global_pps = self.read_global_rate(elapsed_s)
         dropped_mbps, dropped_pps = self.read_dropped_rate(elapsed_s)
@@ -789,6 +869,7 @@ class XdpRateDaemon:
                 LOG.exception("tick failed")
             time.sleep(self.config.interval_seconds)
         self.remove_monitor()
+        self.close_control()
         LOG.info("Daemon stopped")
 
     def request_stop(self, *_args: object) -> None:

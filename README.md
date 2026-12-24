@@ -685,7 +685,13 @@ of a trusted group in `/etc/xdp-rate-limit/config.json`, for example
 the setting. The daemon atomically publishes `/run/xdp-rate-monitor/IFACE.json`
 (mode 0640) after each rate calculation. This includes sensitive source addresses.
 Normal shutdown or disabling export removes the snapshot. Discard stale files after
-a crash. No socket, additional BPF map traversal or changes to ban policy.
+a crash. The export does no additional BPF map traversal and changes no ban policy.
+
+To let the same group remove bans, also set `"monitor_unban": true`. It is off by
+default. The daemon then listens on the local socket `/run/xdp-rate-monitor/IFACE.sock`
+(mode 0660) for datagrams of the form `unban 203.0.113.5`. Whoever can write to it can
+lift any ban, but cannot ban, change limits or the whitelist, or stop the filter. A
+source that still exceeds the limits is banned again. Every removal is logged.
 
 Version 1 includes Unix `time`, configured `interval`, actual `elapsed` seconds,
 `pass` and `drop` pairs [Mbps, PPS] for non-whitelisted IPv4. `drop: null` signals
@@ -693,5 +699,8 @@ an old BPF object. `sources` contains the first 128 active PASS addresses by Mbp
 with the same rate pairs. `active_sources` counts usable deltas (new sources need
 two observations). `scan_limited` flags a possible scan cap. `tick_ms` measures
 daemon work through ban processing, excluding sleep and export. `bans` and
-`new_bans` include simulations when `dry_run` is set. Tests on Linux run with
+`new_bans` include simulations when `dry_run` is set. `banned` lists the 100 latest bans,
+newest first: `ip`, Unix `since` and `until`, `reason`, `mbps` and `pps` at the moment
+of the ban. `until: null` is a permanent ban, other empty fields mean that the ban is
+older than the daemon process. `unban` tells whether the socket is open. Tests on Linux run with
 `python3 -m unittest discover -s tests`.
