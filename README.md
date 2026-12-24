@@ -81,7 +81,7 @@ the wrapper ([`src/xdp-rate-limit-wrapper`](src/xdp-rate-limit-wrapper)).
 > `xdp-rate-limit@<iface>`. Find yours with `ip -br link`.
 
 ```bash
-sudo ./install.sh eth0
+sudo bash install.sh eth0
 ```
 
 Where `eth0` is the server's external interface. Find yours with:
@@ -98,18 +98,15 @@ see [Important notes](#important-notes).
 
 ## Update
 
-To upgrade an existing install to a newer version, pull the new sources and re-run
-the installer with your interface. `install.sh` recompiles the BPF object and the
-loader, reinstalls the daemon, wrapper and systemd unit, and **keeps your existing
-`/etc/xdp-rate-limit/config.json`** untouched. A restart is required to load the
-new binaries — re-running the installer does not restart a service that is already
-running:
+The installer checks the configuration and fills in missing defaults. Existing
+limits, whitelist, reader group and explicit opt-out are preserved. Changes to
+the binaries, daemon, wrapper or unit restart the selected service automatically.
+Schedule upgrades outside attacks. Reinstalling identical files skips the restart.
 
 ```bash
 cd xdp-rate-limit-smart
-git pull
-sudo ./install.sh eth0
-sudo systemctl restart xdp-rate-limit@eth0
+git pull --ff-only
+sudo bash install.sh eth0
 ```
 
 Then confirm it came back up cleanly and check the log — `NRestarts` should not be
@@ -120,12 +117,8 @@ systemctl status xdp-rate-limit@eth0
 sudo journalctl -u xdp-rate-limit@eth0 -n 20 --no-pager
 ```
 
-The restart cleanly detaches and re-attaches XDP, so it is safe to run on a live
-server. It does clear the active bans — the pinned maps are removed on stop and
-recreated empty on start — but this is harmless: any source still over the limit is
-re-banned within a tick or two (bans are temporary anyway, and `/sys/fs/bpf` does
-not survive a reboot). If you changed only the Python daemon and want to skip the
-recompile, you can reinstall just that file instead of the full installer:
+A restart briefly interrupts filtering and clears dynamic bans.
+For a manual daemon-only update, run
 
 ```bash
 sudo install -m0755 src/xdp_rate_daemon.py /usr/local/sbin/xdp-rate-daemon
@@ -199,7 +192,7 @@ Before applying, check that the JSON is valid — otherwise the daemon keeps the
 old config and logs `Config reload failed`:
 
 ```bash
-python3 -m json.tool /etc/xdp-rate-limit/config.json >/dev/null && echo "JSON OK"
+sudo python3 -m json.tool /etc/xdp-rate-limit/config.json >/dev/null && echo "JSON OK"
 ```
 
 The daemon **hot-reloads** the file on `mtime` change — no restart needed, new
@@ -341,7 +334,7 @@ global=7.531Mbps/12000pps dropped=11.480Mbps/9000pps smart_exceeded=True active_
 banned IPs. Tools that read the interface counters (`btop`, `ip -s link`) usually
 show about the sum of the two, plus IPv6 and whitelisted traffic, which are in
 neither. `dropped=n/a` means the loaded BPF program predates this counter: re-run
-`install.sh` and restart the service.
+`install.sh` and check that the service loaded the new program.
 
 Under systemd the interface and the timestamp come from the journal prefix
 (`Jul 14 15:01:54 host xdp-rate-limit@eth0[3428]: INFO ...`), so the daemon does not
@@ -637,11 +630,11 @@ Background on the XDP and eBPF technology this project is built on:
 - [libbpf](https://github.com/libbpf/libbpf) — the loader library used by
   [`src/xdp_loader.c`](src/xdp_loader.c).
 
-## Optional local monitoring
+## Local monitoring
 
-Set `"monitor_gid": 1000` in the active JSON config, replacing 1000 with a trusted
-reader group ID. The default `null` disables export. Use a dedicated group if that
-GID is shared. The daemon atomically publishes `/run/xdp-rate-monitor/IFACE.json`
+Export defaults to `"monitor_gid": 1000`. Check group membership and use a
+dedicated trusted GID if needed. Set `null` to disable export. Explicit opt-outs
+survive upgrades. The daemon atomically publishes `/run/xdp-rate-monitor/IFACE.json`
 (mode 0640) after each rate calculation. This includes sensitive source addresses.
 Normal shutdown or disabling export removes the snapshot. Discard stale files after
 a crash. No socket, additional BPF map traversal or changes to ban policy.

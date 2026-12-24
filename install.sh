@@ -42,43 +42,40 @@ if [[ -n "$MULTIARCH" && -d "/usr/include/$MULTIARCH" ]]; then
   INCLUDE_ARGS+=("-I/usr/include/$MULTIARCH")
 fi
 
+build=$(mktemp -d)
+trap 'rm -f "$build/filter.o" "$build/loader"; rmdir "$build"' EXIT
 clang -O2 -g -Wall -target bpf -D__TARGET_ARCH_${TARGET_ARCH} "${INCLUDE_ARGS[@]}" \
   -c src/xdp_rate_limit.bpf.c \
-  -o /usr/local/lib/xdp-rate-limit/xdp_rate_limit.bpf.o
+  -o "$build/filter.o"
 
-gcc -O2 -g -Wall src/xdp_loader.c -o /usr/local/sbin/xdp-rate-loader -lbpf -lelf -lz
-install -m 0755 src/xdp_rate_daemon.py /usr/local/sbin/xdp-rate-daemon
-install -m 0755 src/xdp-rate-limit-wrapper /usr/local/sbin/xdp-rate-limit-wrapper
-install -m 0644 systemd/xdp-rate-limit@.service /etc/systemd/system/xdp-rate-limit@.service
+gcc -O2 -g -Wall src/xdp_loader.c -o "$build/loader" -lbpf -lelf -lz
+# Validate before replacing any installed binaries. Never overwrite an
+# existing whitelist, limits, custom group or explicit opt-out.
+SSH_CONNECTION=${SSH_CONNECTION:-}
+python3 -B -m src.install_config "${SSH_CONNECTION%% *}"
 
-if [[ ! -f /etc/xdp-rate-limit/config.json ]]; then
-  cp etc/config.json /etc/xdp-rate-limit/config.json
-
-  # Try to protect the current SSH client automatically.
-  SSH_CONN="${SSH_CONNECTION:-}"
-  SSH_IP="${SSH_CONN%% *}"
-  if [[ -n "$SSH_CONN" && "$SSH_IP" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-    python3 - "$SSH_IP" <<'PY'
-import json, sys
-path = "/etc/xdp-rate-limit/config.json"
-ip = sys.argv[1]
-with open(path, "r", encoding="utf-8") as f:
-    cfg = json.load(f)
-wl = cfg.setdefault("whitelist", [])
-if ip not in wl:
-    wl.append(ip)
-with open(path, "w", encoding="utf-8") as f:
-    json.dump(cfg, f, indent=2)
-    f.write("\n")
-PY
-    echo "Added current SSH client to whitelist: $SSH_IP"
+changed=0
+deploy() {
+  if ! cmp -s "$2" "$3"; then
+    install -m "$1" "$2" "$3"
+    changed=1
   fi
-else
-  echo "Keeping existing /etc/xdp-rate-limit/config.json"
-fi
+}
+deploy 0644 "$build/filter.o" /usr/local/lib/xdp-rate-limit/xdp_rate_limit.bpf.o
+deploy 0755 "$build/loader" /usr/local/sbin/xdp-rate-loader
+deploy 0755 src/xdp_rate_daemon.py /usr/local/sbin/xdp-rate-daemon
+deploy 0755 src/xdp-rate-limit-wrapper /usr/local/sbin/xdp-rate-limit-wrapper
+deploy 0644 systemd/xdp-rate-limit@.service /etc/systemd/system/xdp-rate-limit@.service
 
+unit="xdp-rate-limit@${IFACE}.service"
 systemctl daemon-reload
-systemctl enable --now "xdp-rate-limit@${IFACE}.service"
+systemctl enable "$unit"
+if (( changed )) && systemctl is-active --quiet "$unit"; then
+  echo "Reloading updated filter. Dynamic bans will be cleared."
+  systemctl restart "$unit"
+else
+  systemctl start "$unit"
+fi
 
 echo
 echo "Installed and started: xdp-rate-limit@${IFACE}.service"

@@ -348,7 +348,7 @@ class Config:
     idle_summary_log_interval_seconds: int = 300
     whitelist: Tuple[str, ...] = ("127.0.0.1",)
     dry_run: bool = False
-    monitor_gid: Optional[int] = None
+    monitor_gid: Optional[int] = 1000
 
     @staticmethod
     def from_json(path: Path) -> "Config":
