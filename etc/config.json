@@ -7,6 +7,8 @@
 
   "smart_ban_min_mbps": 3.0,
   "smart_ban_min_pps": 0,
+  "smart_ban_min_ticks": 3,
+  "smart_ban_urgent_factor": 20,
 
   "per_ip_mbps_limit": 0,
   "per_ip_pps_limit": 0,

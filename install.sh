@@ -63,6 +63,7 @@ deploy() {
 deploy 0644 "$build/filter.o" /usr/local/lib/xdp-rate-limit/xdp_rate_limit.bpf.o
 deploy 0755 "$build/loader" /usr/local/sbin/xdp-rate-loader
 deploy 0755 src/xdp_rate_daemon.py /usr/local/sbin/xdp-rate-daemon
+ln -sfn xdp-rate-daemon /usr/local/sbin/xdp-bans
 deploy 0755 src/xdp-rate-limit-wrapper /usr/local/sbin/xdp-rate-limit-wrapper
 deploy 0644 systemd/xdp-rate-limit@.service /etc/systemd/system/xdp-rate-limit@.service
 
@@ -98,6 +99,7 @@ done < <(systemctl list-units --plain --no-legend --state=active 'xdp-rate-limit
 echo
 echo "Installed and started: xdp-rate-limit@${IFACE}.service"
 echo "Config: /etc/xdp-rate-limit/config.json"
+echo "Bans: sudo xdp-bans, to remove one: sudo xdp-bans remove IP"
 echo "Logs: sudo journalctl -u xdp-rate-limit@${IFACE} -f"
 echo
 echo "IMPORTANT: make sure your admin/SSH IP is in whitelist before lowering limits."

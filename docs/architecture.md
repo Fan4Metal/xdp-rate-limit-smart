@@ -220,6 +220,7 @@ tick():
       seed prev counters ; return
   elapsed_s = (now - prev_tick) monotonic
   cleanup_expired_bans(now)           # remove & log UNBAN for lapsed bans
+  forget_removed_bans(now)            # every 5 s: bans deleted from the map by xdp-bans
   global_mbps, global_pps = read_global_rate(elapsed_s)
   dropped_mbps, dropped_pps = read_dropped_rate(elapsed_s)   # log only
   rates = read_rates(elapsed_s)       # per-IP deltas → Mbps/PPS, sorted desc
@@ -228,7 +229,9 @@ tick():
       if r over per_ip_*_limit: candidates[r] = "direct-per-ip"
   if smart_global_enabled and (global over global_*_limit):   # RULE 2 — smart
       for r in rates:
-          if r over smart_ban_min_*: candidates.setdefault(r, "smart-global")
+          if r over smart_ban_min_* for smart_ban_min_ticks ticks in a row
+             (one tick if global is smart_ban_urgent_factor times over its limit):
+              candidates.setdefault(r, "smart-global")
   for r in candidates sorted by rate desc, up to max_bans_per_tick:
       ban(r)
   idle = no candidates and no active bans and global gate not crossed
@@ -259,7 +262,11 @@ true this tick:
 1. *Global gate* — the whole interface is above `global_mbps_limit` (or
    `global_pps_limit`). If not, no smart bans at all this tick.
 2. *Per-source gate* — the individual IP is above `smart_ban_min_mbps` (or
-   `smart_ban_min_pps`).
+   `smart_ban_min_pps`) and has been for `smart_ban_min_ticks` ticks in a row. A
+   client that regains a lost connection sends its whole queue in one tick, and a
+   higher value keeps it from being banned. The streak is counted with a closed
+   global gate too, so a source that was already noisy gets no extra time. Under a
+   heavy flood (`smart_ban_urgent_factor`) one tick is enough.
 
 Reason logged: `smart-global`. The point is to leave even fairly heavy clients
 alone while the link is calm, and only start banning the biggest contributors once

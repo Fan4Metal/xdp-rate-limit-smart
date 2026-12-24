@@ -9,7 +9,10 @@ source addresses. It supports two independent rules:
    or per_ip_pps_limit.
 2) Smart global mode: only when total ingress traffic on the interface exceeds
    global_mbps_limit/global_pps_limit, ban sources whose own traffic exceeds
-   smart_ban_min_mbps/smart_ban_min_pps.
+   smart_ban_min_mbps/smart_ban_min_pps for smart_ban_min_ticks ticks in a row.
+
+Started under the name xdp-bans (a symlink made by install.sh), the same file is
+a command that lists active bans and removes them.
 
 No BCC dependency. Uses the bpf() syscall directly through ctypes.
 """
@@ -46,6 +49,9 @@ BPF_ANY = 0
 
 # Kernel-internal errno that bpf(2) leaks to userspace; Python's errno lacks it.
 ENOTSUPP = 524
+
+PIN_BASE = Path("/sys/fs/bpf/xdp-rate-limit")
+BAN_SYNC_NS = 5 * 1_000_000_000
 
 LOG = logging.getLogger("xdp-rate-limit")
 
@@ -335,6 +341,12 @@ class Config:
     # Then ban only IPs above these per-source thresholds.
     smart_ban_min_mbps: float = 3.0
     smart_ban_min_pps: float = 0.0
+    # Ticks in a row a source must stay above them. A client that regains a lost
+    # connection delivers everything it queued in one burst, which is no attack.
+    smart_ban_min_ticks: int = 1
+    # Under a heavy flood there is no time to wait: once the interface total is this
+    # many times above its limit, one tick is enough. 0 = always wait.
+    smart_ban_urgent_factor: float = 20.0
 
     ban_seconds: int = 300
     extend_ban_on_repeat: bool = True
@@ -367,6 +379,10 @@ class Config:
             raise ValueError("monitor_gid must be a numeric group id or null")
         if c.interval_seconds <= 0:
             raise ValueError("interval_seconds must be > 0")
+        if type(c.smart_ban_min_ticks) is not int or c.smart_ban_min_ticks < 1:
+            raise ValueError("smart_ban_min_ticks must be a whole number >= 1")
+        if c.smart_ban_urgent_factor != 0 and not c.smart_ban_urgent_factor >= 1:
+            raise ValueError("smart_ban_urgent_factor must be 0 or >= 1")
         if c.ban_seconds < 0:
             raise ValueError("ban_seconds must be >= 0")
         if c.max_bans_per_tick < 1:
@@ -398,6 +414,8 @@ class XdpRateDaemon:
         self.prev_dropped: Optional[Tuple[int, int]] = None
         self.prev_tick_ns: Optional[int] = None
         self.known_bans: Dict[bytes, int] = {}
+        self.last_ban_sync_ns = 0
+        self.smart_streak: Dict[bytes, int] = {}
         self.last_summary_ns = 0
         self.last_export_error = None
         self.monitor_path: Optional[Path] = None
@@ -519,6 +537,18 @@ class XdpRateDaemon:
             self.blacklist.delete(key)
             self.known_bans.pop(key, None)
             LOG.info("UNBAN %s", self.key_to_ip(key))
+
+    def forget_removed_bans(self, now_ns: int) -> None:
+        # xdp-bans deletes map entries behind our back. Keep the number of active
+        # bans honest and let extend_ban_on_repeat=false ban such a source again.
+        # Dry-run bans never reach the map.
+        if self.config.dry_run or not self.known_bans or now_ns - self.last_ban_sync_ns < BAN_SYNC_NS:
+            return
+        self.last_ban_sync_ns = now_ns
+        present = {key for key, _ in self.blacklist.items()}
+        for key in [key for key in self.known_bans if key not in present]:
+            del self.known_bans[key]
+            LOG.info("UNBAN %s (removed manually)", self.key_to_ip(key))
 
     def is_whitelisted_ip_key(self, key: bytes) -> bool:
         ip = ipaddress.ip_address(self.key_to_ip(key))
@@ -685,6 +715,7 @@ class XdpRateDaemon:
         self.prev_tick_ns = now_ns
 
         self.cleanup_expired_bans(now_ns)
+        self.forget_removed_bans(now_ns)
 
         global_mbps, global_pps = self.read_global_rate(elapsed_s)
         dropped_mbps, dropped_pps = self.read_dropped_rate(elapsed_s)
@@ -699,9 +730,16 @@ class XdpRateDaemon:
         global_exceeded = False
         if self.config.smart_global_enabled:
             global_exceeded = self.over(global_mbps, self.config.global_mbps_limit) or self.over(global_pps, self.config.global_pps_limit)
+            # Counted while the global gate is closed too, so a source that was
+            # already noisy is banned as soon as the gate opens.
+            noisy = [r for r in rates if self.rate_hits_smart_minimum(r)]
+            self.smart_streak = {r.key: self.smart_streak.get(r.key, 0) + 1 for r in noisy}
             if global_exceeded:
-                for r in rates:
-                    if self.rate_hits_smart_minimum(r):
+                factor = self.config.smart_ban_urgent_factor
+                urgent = (self.over(global_mbps, self.config.global_mbps_limit * factor)
+                          or self.over(global_pps, self.config.global_pps_limit * factor))
+                for r in noisy:
+                    if urgent or self.smart_streak[r.key] >= self.config.smart_ban_min_ticks:
                         candidates.setdefault(r.key, (r, "smart-global"))
 
         ordered = sorted(candidates.values(), key=lambda x: (x[0].mbps, x[0].pps), reverse=True)
@@ -787,7 +825,65 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
+def active_bans(blacklist: BpfMap, now_ns: int) -> Dict[str, Optional[int]]:
+    """Banned addresses with the seconds left, None for a permanent ban."""
+    result: Dict[str, Optional[int]] = {}
+    for key, raw in blacklist.items():
+        (expires_ns,) = struct.unpack("<Q", raw)
+        if not expires_ns:
+            result[socket.inet_ntoa(key)] = None
+        elif expires_ns > now_ns:
+            result[socket.inet_ntoa(key)] = (expires_ns - now_ns) // 1_000_000_000
+    return result
+
+
+def bans_main(argv: List[str], base: Path = PIN_BASE) -> int:
+    p = argparse.ArgumentParser(prog="xdp-bans", description="List active bans of the XDP filter or remove them")
+    p.add_argument("-i", "--iface", help="only this interface; default: every filtered one")
+    commands = p.add_subparsers(dest="command")
+    commands.add_parser("list", help="list active bans (default)")
+    remove = commands.add_parser("remove", help="remove the ban of the given addresses")
+    remove.add_argument("ip", nargs="*", type=ipaddress.IPv4Address)
+    remove.add_argument("--all", action="store_true", help="remove every ban")
+    args = p.parse_args(argv)
+    if args.command == "remove" and bool(args.ip) == args.all:
+        p.error("give the addresses to remove or --all")
+    if os.geteuid() != 0:
+        print("Run as root: sudo xdp-bans", file=sys.stderr)
+        return 1
+
+    maps = [path for path in sorted(base.glob("*/blacklist_map")) if args.iface in (None, path.parent.name)]
+    if not maps:
+        print("The filter is not running" + (f" on {args.iface}" if args.iface else ""), file=sys.stderr)
+        return 1
+    wanted = {str(ip) for ip in args.ip} if args.command == "remove" else set()
+    found = set()
+    for path in maps:
+        iface, blacklist = path.parent.name, BpfMap(path, 4, 8)
+        try:
+            bans = active_bans(blacklist, time.monotonic_ns())
+            if args.command == "remove":
+                for ip in bans if args.all else sorted(wanted & bans.keys()):
+                    blacklist.delete(socket.inet_aton(ip))
+                    print(f"{iface}: removed the ban of {ip}")
+            else:
+                for ip, left in sorted(bans.items(), key=lambda ban: (ban[1] is None, ban[1])):
+                    until = "permanent" if left is None else f"{left // 60}m {left % 60:02}s left"
+                    print(f"{iface:<10} {ip:<15}  {until}")
+            found |= bans.keys()
+        finally:
+            blacklist.close()
+    missing = sorted(wanted - found)
+    for ip in missing:
+        print(f"{ip} is not banned", file=sys.stderr)
+    if not found and not missing:
+        print("No active bans")
+    return 1 if missing else 0
+
+
 def main() -> int:
+    if Path(sys.argv[0]).name == "xdp-bans":
+        return bans_main(sys.argv[1:])
     args = parse_args()
     configure_logging(args.verbose)
 
@@ -795,7 +891,7 @@ def main() -> int:
         print("This daemon must run as root.", file=sys.stderr)
         return 1
 
-    pin_dir = Path(args.pin_dir) if args.pin_dir else Path("/sys/fs/bpf/xdp-rate-limit") / args.iface
+    pin_dir = Path(args.pin_dir) if args.pin_dir else PIN_BASE / args.iface
     daemon = XdpRateDaemon(args.iface, Path(args.config), pin_dir)
     signal.signal(signal.SIGTERM, daemon.request_stop)
     signal.signal(signal.SIGINT, daemon.request_stop)

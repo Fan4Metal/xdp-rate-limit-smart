@@ -26,8 +26,8 @@ make clean
 sudo ./install.sh eth0   # full install: apt deps, compile, install, enable systemd unit
 ```
 
-There is no test suite. `make pycheck` (`python3 -m py_compile`) is the only check
-that runs cross-platform; use it after editing the daemon.
+Run the unit tests with `python3 -B -m unittest discover -s tests` on Linux or WSL (they
+need no root and no BPF). `make pycheck` (`python3 -m py_compile`) runs on any OS.
 
 Runtime inspection on a deployed host:
 ```bash
@@ -73,7 +73,9 @@ systemd xdp-rate-limit@IFACE.service
   Every `interval_seconds` it reads counter deltas, converts to Mbps/PPS, and bans.
   Two independent rules: **direct per-IP** (always fires) and **smart-global** (bans
   top sources only when the interface total crosses a global gate). Config
-  hot-reloads on file `mtime` change. Bans carry an expiry and auto-unban.
+  hot-reloads on file `mtime` change. Bans carry an expiry and auto-unban. Started
+  through the symlink `xdp-bans`, the same file is the command that lists and removes
+  bans; the daemon notices entries deleted from the map (`forget_removed_bans`).
 
 - **[src/xdp-rate-limit-wrapper](src/xdp-rate-limit-wrapper)** — glue script:
   mounts bpffs, calls the loader, then `exec`s the daemon. `stop` unloads.
@@ -117,7 +119,8 @@ if you edit the packet path.
 - **Spoofed/randomized-source floods defeat it**: `stats_map` is LRU, so entries for
   transient spoofed IPs are evicted before any single IP accumulates a bannable
   delta. This tool targets noisy real clients, not volumetric DDoS.
-- Reaction latency ≈ one interval; a new IP is only caught on its second tick.
+- Reaction latency ≈ `smart_ban_min_ticks` intervals (one for the direct limit); a new
+  IP is only measured from its second tick.
 - `blacklist_map` caps at 262144 entries; on overflow the daemon logs and stops
   adding bans.
 

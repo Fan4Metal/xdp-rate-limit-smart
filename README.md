@@ -21,6 +21,7 @@ IPv6 is passed through without filtering in this version — see
 - [Smart mode](#smart-mode)
 - [Direct per-IP limit](#direct-per-ip-limit)
 - [Logs](#logs)
+- [Viewing and removing bans](#viewing-and-removing-bans)
 - [Status & diagnostics](#status--diagnostics)
 - [Dry-run](#dry-run)
 - [Stop & uninstall from an interface](#stop--uninstall-from-an-interface)
@@ -40,10 +41,12 @@ IPv6 is passed through without filtering in this version — see
 - Per-source-IPv4 stats.
 - **Smart global mode** ([details](#smart-mode)):
   - total traffic above `global_mbps_limit` / `global_pps_limit`;
-  - bans IPs above `smart_ban_min_mbps` / `smart_ban_min_pps`.
+  - bans IPs that stay above `smart_ban_min_mbps` / `smart_ban_min_pps` for
+    `smart_ban_min_ticks` measurements in a row.
 - Optional direct per-IP limit via `per_ip_mbps_limit` / `per_ip_pps_limit`
   ([details](#direct-per-ip-limit)).
-- Temporary bans with automatic unban.
+- Temporary bans with automatic unban, and a command to
+  [list and remove them](#viewing-and-removing-bans).
 - IPv4 and CIDR whitelist, e.g. `1.2.3.4` or `10.0.0.0/24`.
 - systemd service.
 
@@ -146,6 +149,8 @@ threshold 3 Mbps, ban IPs from 0.25 Mbps or 350 pps:
 
   "smart_ban_min_mbps": 0.25,
   "smart_ban_min_pps": 350,
+  "smart_ban_min_ticks": 3,
+  "smart_ban_urgent_factor": 20,
 
   "per_ip_mbps_limit": 0,
   "per_ip_pps_limit": 0,
@@ -170,6 +175,14 @@ threshold of several Mbps lets most of them through. Measure your own clients fi
 
 - Several clients behind one IP (NAT) add up: with a 350 pps gate, three such clients
   can be banned while the global gate is open.
+- With `smart_ban_min_ticks: 3` a source is banned after three measurements in a row
+  above its gate, about three seconds. A client whose connection drops and comes back
+  delivers all queued packets in one burst: 25 seconds of play look like 3000 pps for
+  one second. At `1` such clients get banned.
+- With `smart_ban_urgent_factor: 20` that wait is skipped once the total reaches 20 times
+  the global limit, 60 Mbps here, so a heavy flood is still cut off in one measurement.
+  Keep the product above what all your clients send if they reconnect together, about
+  2 Mbps each, or an outage on the route gets all of them banned.
 - `max_bans_per_tick` decides how fast a large attack is cut off: at 50 per tick,
   2000 sources take at least 40 ticks.
 - The server's own downloads (`apt`, `docker pull`, backups) are inbound traffic too
@@ -216,7 +229,8 @@ nobody is hurt. Smart mode instead asks two questions in order, and bans an IP
 1. **Is the interface actually under pressure?** — the *global gate*: total inbound
    traffic must cross `global_mbps_limit` (or `global_pps_limit`).
 2. **Is this specific IP a meaningful part of that pressure?** — the *per-source
-   gate*: the IP's own rate must cross `smart_ban_min_mbps` (or `smart_ban_min_pps`).
+   gate*: the IP's own rate must cross `smart_ban_min_mbps` (or `smart_ban_min_pps`)
+   and stay there for `smart_ban_min_ticks` measurements.
 
 So while the link is calm, even a fairly busy client is left alone. Only once the
 aggregate becomes a problem does the daemon start banning the biggest contributors.
@@ -231,8 +245,10 @@ Every `interval_seconds` the daemon:
    interval.
 2. Evaluates the global gate. If it is **not** crossed (or `smart_global_enabled`
    is `false`), no smart bans happen this tick.
-3. If it **is** crossed, every source above the per-source gate becomes a ban
-   candidate (`reason=smart-global`).
+3. If it **is** crossed, every source that has been above the per-source gate for the
+   last `smart_ban_min_ticks` ticks, this one included, becomes a ban candidate
+   (`reason=smart-global`). Ticks with a closed global gate count too. When the total is
+   `smart_ban_urgent_factor` times above its limit, one tick is enough.
 4. Candidates are sorted by rate (highest first) and banned, up to
    `max_bans_per_tick` per tick, for `ban_seconds` each.
 5. Bans auto-expire; the daemon removes them and logs `UNBAN`.
@@ -248,7 +264,9 @@ Mbps is used for the global gate. A limit triggers when the measured value is
 | `smart_global_enabled` | Master switch for smart mode. |
 | `global_mbps_limit` / `global_pps_limit` | Global gate: interface totals that must be exceeded before any smart ban. `0` disables that metric. |
 | `smart_ban_min_mbps` / `smart_ban_min_pps` | Per-source gate: only IPs above this are banned once the global gate is open. `0` disables that metric. |
-| `ban_seconds` | Ban duration; `0` = permanent until removed. |
+| `smart_ban_min_ticks` | How many measurements in a row a source must stay above the per-source gate. `1` bans at once and is used when the key is missing; new installs get `3`. |
+| `smart_ban_urgent_factor` | The wait of `smart_ban_min_ticks` is skipped when the interface total is at least this many times its global limit. `20` by default, `0` always waits. |
+| `ban_seconds` | Ban duration; `0` = permanent until [removed](#viewing-and-removing-bans). |
 | `extend_ban_on_repeat` | If `true`, a still-offending IP has its ban extended instead of left to expire. |
 | `max_bans_per_tick` | Safety cap on how many IPs can be banned per interval. |
 | `interval_seconds` | Measurement/decision interval. |
@@ -314,6 +332,9 @@ To always ban an IP, even without exceeding the global limit:
 
 Any IP above 5 Mbps is then banned immediately.
 
+The two rules work together: with `smart_ban_min_ticks: 3` in smart mode, a direct limit
+far above any burst of a normal client still cuts off a very strong source in one tick.
+
 ## Logs
 
 ```bash
@@ -365,6 +386,30 @@ you pick thresholds — and until those are set the limiter is idle by definitio
 so slow mode would starve you of exactly the data you are collecting. Note also
 that with `smart_global_enabled: false` the global gate is never evaluated, so
 "idle" then means only "no per-IP candidates and no active bans".
+
+## Viewing and removing bans
+
+`xdp-bans` lists active bans with the time left and removes them. The filter keeps
+running and other bans stay:
+
+```bash
+sudo xdp-bans                        # list
+sudo xdp-bans remove 203.0.113.5     # remove one or several addresses
+sudo xdp-bans remove --all           # remove every ban
+```
+
+By default it covers every interface with a running filter; `-i eth0` before the command
+selects one. The daemon notices the removal within five seconds and logs
+`UNBAN ... (removed manually)`.
+
+The reason for a ban is in the log:
+
+```bash
+sudo journalctl -u xdp-rate-limit@eth0 | grep "BAN 203.0.113.5"
+```
+
+A source that keeps sending too much is banned again. To exempt an address for good, add
+it to the `whitelist`.
 
 ## Status & diagnostics
 

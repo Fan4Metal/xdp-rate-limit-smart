@@ -225,6 +225,7 @@ tick():
       сохранить пред. счётчики ; return
   elapsed_s = (now - prev_tick) по монотонным часам
   cleanup_expired_bans(now)           # удалить и залогировать UNBAN для истёкших банов
+  forget_removed_bans(now)            # раз в 5 с: баны, удалённые из карты командой xdp-bans
   global_mbps, global_pps = read_global_rate(elapsed_s)
   dropped_mbps, dropped_pps = read_dropped_rate(elapsed_s)   # только для лога
   rates = read_rates(elapsed_s)       # дельты по IP → Mbps/PPS, сортировка по убыванию
@@ -233,7 +234,9 @@ tick():
       если r выше per_ip_*_limit: candidates[r] = "direct-per-ip"
   если smart_global_enabled и (global выше global_*_limit):   # ПРАВИЛО 2 — smart
       for r in rates:
-          если r выше smart_ban_min_*: candidates.setdefault(r, "smart-global")
+          если r выше smart_ban_min_* smart_ban_min_ticks тиков подряд
+             (один тик, если global выше порога в smart_ban_urgent_factor раз):
+              candidates.setdefault(r, "smart-global")
   for r из candidates по убыванию скорости, не более max_bans_per_tick:
       ban(r)
   idle = нет candidates, нет активных банов, глобальный гейт не перейдён
@@ -264,7 +267,11 @@ tick():
 1. *Глобальные ворота* — весь интерфейс выше `global_mbps_limit` (или
    `global_pps_limit`). Если нет — в этом тике никаких smart-банов вообще.
 2. *Ворота по источнику* — конкретный IP выше `smart_ban_min_mbps` (или
-   `smart_ban_min_pps`).
+   `smart_ban_min_pps`) и держится там `smart_ban_min_ticks` тиков подряд. Клиент,
+   у которого восстановилась связь, отправляет всю накопленную очередь за один тик,
+   и значение больше единицы защищает его от бана. Серия считается и при закрытых
+   глобальных воротах, поэтому уже шумный источник не получает отсрочки. При сильном
+   флуде (`smart_ban_urgent_factor`) достаточно одного тика.
 
 В логе причина: `smart-global`. Смысл в том, чтобы не трогать даже довольно
 нагруженных клиентов, пока канал спокоен, и начинать банить самых крупных
