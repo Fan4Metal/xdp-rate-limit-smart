@@ -634,9 +634,10 @@ Background on the XDP and eBPF technology this project is built on:
 
 ## Local monitoring
 
-Export defaults to `"monitor_gid": 1000`. Check group membership and use a
-dedicated trusted GID if needed. Set `null` to disable export. Explicit opt-outs
-survive upgrades. The daemon atomically publishes `/run/xdp-rate-monitor/IFACE.json`
+Export is off by default (`"monitor_gid": null`). To enable it, set the numeric GID
+of a trusted group in `/etc/xdp-rate-limit/config.json`, for example
+`"monitor_gid": 1000`. The daemon picks it up without a restart, and upgrades keep
+the setting. The daemon atomically publishes `/run/xdp-rate-monitor/IFACE.json`
 (mode 0640) after each rate calculation. This includes sensitive source addresses.
 Normal shutdown or disabling export removes the snapshot. Discard stale files after
 a crash. No socket, additional BPF map traversal or changes to ban policy.

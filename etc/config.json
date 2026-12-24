@@ -23,6 +23,6 @@
     "127.0.0.1"
   ],
 
-  "monitor_gid": 1000,
+  "monitor_gid": null,
   "dry_run": false
 }

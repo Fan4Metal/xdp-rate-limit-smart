@@ -55,4 +55,4 @@ if __name__ == "__main__":
     changed = configure(target, Path("etc/config.json"), sys.argv[1])
     print("Updated" if changed else "Keeping", target)
     gid = Config.from_json(target).monitor_gid
-    print("Monitor export:", "disabled" if gid is None else f"group {gid} (check group membership)")
+    print("Monitor export:", "disabled (monitor_gid is null)" if gid is None else f"group {gid} (check group membership)")
