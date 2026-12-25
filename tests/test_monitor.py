@@ -71,6 +71,8 @@ class ExportTests(unittest.TestCase):
         self.publish()
         data = json.loads(self.path.read_bytes())
         self.assertEqual((data["bans"], len(data["banned"]), data["unban"]), (151, 100, False))
+        self.assertEqual((len(data["banned_ips"]), data["banned_ips"][:2]), (151, ["10.1.0.1", "10.0.0.149"]))
+        self.assertEqual(self.daemon.banned_ips(3), data["banned_ips"][:3])
         self.assertEqual(data["banned"][0], {"ip": "10.1.0.1", "since": 5.0, "reason": "smart-global",
                                              "mbps": 2.049, "pps": 3258, "until": None})
         self.assertEqual((data["banned"][1]["ip"], data["banned"][1]["since"]), ("10.0.0.149", None))

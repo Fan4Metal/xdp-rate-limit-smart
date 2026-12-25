@@ -856,6 +856,10 @@ class XdpRateDaemon:
                            "until": round(now + (expires_ns - now_ns) / 1e9, 1) if expires_ns else None})
         return result
 
+    def banned_ips(self, limit: int = 10000) -> List[str]:
+        """The addresses alone, enough to tell where a large attack comes from."""
+        return [self.key_to_ip(key) for key in islice(reversed(self.known_bans), limit)]
+
     def export_monitor(self, elapsed_s: float, rates: List[Rate], bans_done: int,
                        passed: Tuple[float, float], dropped: Tuple[float, float],
                        directory: Path = MONITOR_DIR) -> None:
@@ -871,7 +875,8 @@ class XdpRateDaemon:
                 "elapsed": elapsed_s, "pass": passed,
                 "drop": dropped if self.dropped_stats is not None else None,
                 "dry_run": self.config.dry_run, "bans": len(self.known_bans),
-                "banned": self.banned(time.monotonic_ns()), "unban": self.control is not None and self.config.monitor_unban,
+                "banned": self.banned(time.monotonic_ns()), "banned_ips": self.banned_ips(),
+                "unban": self.control is not None and self.config.monitor_unban,
                 "config": self.control is not None and self.config.monitor_config,
                 "settings": self.panel_settings(), "limits": PANEL_LIMITS, "paused_until": self.pause_until,
                 "new_bans": bans_done, "active_sources": len(rates),

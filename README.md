@@ -726,7 +726,8 @@ daemon work through ban processing, excluding sleep and export. `bans` and
 `new_bans` include simulations when `dry_run` is set. `banned` lists the 100 latest bans,
 newest first: `ip`, Unix `since` and `until`, `reason`, `mbps` and `pps` at the moment
 of the ban. `until: null` is a permanent ban, other empty fields mean that the ban is
-older than the daemon process. `unban` and `config` tell which requests are accepted.
+older than the daemon process. `banned_ips` lists the addresses alone, up to 10000
+latest bans in the same order. `unban` and `config` tell which requests are accepted.
 `settings` holds the current values of the settings above, `smart_ban_urgent_factor` and
 `smart_global_enabled`, `limits` their allowed ranges. `paused_until` is the Unix time when
 a pause ends, or null. Tests on Linux run with
