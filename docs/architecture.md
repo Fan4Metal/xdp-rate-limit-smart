@@ -80,13 +80,13 @@ in the hot path on every packet — expensive and hard to change. Instead:
 - The daemon samples those counters on a timer, computes **rates from deltas**,
   and applies human-tunable policy (thresholds, ban durations, whitelist).
 
-The only shared state is the five pinned maps. Neither side calls the other; they
+The only shared state is the six pinned maps. Neither side calls the other; they
 communicate entirely through map contents. This is why map **layout** (sizes and
 byte order) is a hard contract — see [Cross-component contracts](#cross-component-contracts).
 
 ## The BPF maps
 
-All five are declared in [`src/xdp_rate_limit.bpf.c`](../src/xdp_rate_limit.bpf.c)
+All six are declared in [`src/xdp_rate_limit.bpf.c`](../src/xdp_rate_limit.bpf.c)
 and pinned under `/sys/fs/bpf/xdp-rate-limit/<iface>/` by the loader.
 
 | Map | Type | Key | Value | Written by | Read by |
@@ -96,6 +96,7 @@ and pinned under `/sys/fs/bpf/xdp-rate-limit/<iface>/` by the loader.
 | `dropped_stats_map` | `PERCPU_ARRAY` (1) | `u32` index `0` | `traffic_stats` | XDP | daemon |
 | `blacklist_map` | `HASH` (262144) | `u32` src IPv4, network order | `ban_value {u64 expires_ns}` | daemon | XDP |
 | `whitelist_lpm_map` | `LPM_TRIE` (4096) | `ipv4_lpm_key {u32 prefixlen, u32 addr}` | `u8` | daemon | XDP |
+| `udp_limit_map` | `ARRAY` (1) | `u32` index `0` | `udp_limit {u16 first_port, last_port, max_payload, unused}` | daemon | XDP |
 
 Two design choices worth calling out:
 
@@ -130,12 +131,16 @@ fixed decision sequence:
       (expires_ns == 0 means a permanent ban; otherwise a monotonic-ns deadline)
       dropped_stats_map[0].bytes  += frame_len ;  .packets += 1
 
-5. Accounting (only reached if the packet is going to PASS):
+5. Size limit (only with udp_max_payload set):
+   └─ UDP to one of the ports, payload above the limit, not a Quake "connect" → XDP_DROP
+      dropped_stats_map[0].bytes  += frame_len ;  .packets += 1
+
+6. Accounting (only reached if the packet is going to PASS):
    ├─ global_stats_map[0].bytes   += frame_len ;  .packets += 1
    └─ stats_map[src].bytes        += frame_len ;  .packets += 1
       (creates the per-source entry on first sight)
 
-6. XDP_PASS
+7. XDP_PASS
 ```
 
 Two subtleties:
@@ -198,7 +203,7 @@ offers `lookup` / `update` / `delete` / `keys` / `items`.
 
 Startup (`XdpRateDaemon.__init__`):
 
-1. Open the five pinned maps, declaring each one's key/value sizes and whether it
+1. Open the six pinned maps, declaring each one's key/value sizes and whether it
    is per-CPU (this must match the C structs exactly).
 2. `reload_config(force=True)` — load `config.json` and push the whitelist into
    `whitelist_lpm_map`.

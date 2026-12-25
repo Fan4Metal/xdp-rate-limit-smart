@@ -19,6 +19,7 @@ IPv6 is passed through without filtering in this version — see
 - [Update](#update)
 - [Configuration](#configuration)
 - [Smart mode](#smart-mode)
+- [Limit on the size of UDP packets](#limit-on-the-size-of-udp-packets)
 - [Direct per-IP limit](#direct-per-ip-limit)
 - [Logs](#logs)
 - [Viewing and removing bans](#viewing-and-removing-bans)
@@ -318,6 +319,35 @@ gate is open.
 > banned, the interface total often falls back below `global_mbps_limit`, the gate
 > closes, and smart mode stops banning further — see
 > [Accounting of banned traffic](#accounting-of-banned-traffic).
+
+## Limit on the size of UDP packets
+
+Bans need at least one measurement, so the first second of a flood gets through. Where
+clients send only small packets, large ones can be dropped at once:
+
+```json
+{
+  "udp_max_payload": 800,
+  "udp_max_payload_ports": [27960, 27965]
+}
+```
+
+UDP packets to ports 27960–27965 with more than 800 bytes of payload are then dropped by
+the XDP program itself, from the first one on. `0`, the default, switches the rule off.
+
+- The value must be above what clients really send. During a day on a Quake Live server
+  the packets of about 90 players had at most 465 bytes during play, those of three
+  floods 900–1400. Measure other games first.
+- Quake connection requests (`FF FF FF FF` followed by `connect`) pass at any size,
+  because the Steam ticket in them can be large. They are counted and can lead to a ban
+  like any other traffic.
+- Nobody is banned by this rule, and the dropped packets do not open the global gate.
+  They are part of `dropped=` in the [log summary](#logs).
+- Whitelisted sources are not limited. Fragments after the first have no port and are
+  left to the ban rules. Under `dry_run` nothing is dropped.
+- Floods of small packets are not affected, they are left to the ban rules.
+- The rule saves the host, not the link: traffic that fills the channel of the provider
+  is lost before it reaches the server.
 
 ## Direct per-IP limit
 
@@ -656,6 +686,8 @@ Active blacklisted IPv4 sources are checked before updating `global_stats_map` a
 toward `global_mbps_limit`, do not appear in the top-IP candidates for smart bans,
 and do not keep the smart mode triggered by themselves. They are counted separately,
 in `dropped_stats_map`, only to be shown as `dropped=` in the [log summary](#logs).
+The same goes for packets dropped by the
+[limit on the size of UDP packets](#limit-on-the-size-of-udp-packets).
 
 The whitelist is still checked first, so whitelisted admin addresses bypass both
 the blacklist and accounting.

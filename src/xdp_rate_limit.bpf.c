@@ -7,6 +7,7 @@
 #include <linux/if_vlan.h>
 #include <linux/ip.h>
 #include <linux/in.h>
+#include <linux/udp.h>
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_endian.h>
 
@@ -32,6 +33,14 @@ struct ipv4_lpm_key {
     __u32 addr;
 };
 
+struct udp_limit {
+    // Host byte order. max_payload 0 = the rule is off.
+    __u16 first_port;
+    __u16 last_port;
+    __u16 max_payload;
+    __u16 unused;
+};
+
 struct {
     // Per-CPU + LRU: no cross-CPU cache-line contention, no atomics needed,
     // and memory stays bounded under source-IP floods (oldest entries evicted).
@@ -50,7 +59,8 @@ struct {
 } global_stats_map SEC(".maps");
 
 struct {
-    // Same layout as global_stats_map, but for packets dropped by the blacklist.
+    // Same layout as global_stats_map, but for packets dropped by the blacklist
+    // or by the limit on the size of UDP packets.
     // Informational only: the daemon logs it and never bases a ban on it.
     __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
     __uint(max_entries, 1);
@@ -72,6 +82,13 @@ struct {
     __type(key, struct ipv4_lpm_key); // prefixlen + raw network-order address
     __type(value, __u8);
 } whitelist_lpm_map SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, struct udp_limit);
+} udp_limit_map SEC(".maps");
 
 static __always_inline int parse_eth_proto(void *data, void *data_end, __u64 *offset, __be16 *proto)
 {
@@ -95,6 +112,44 @@ static __always_inline int parse_eth_proto(void *data, void *data_end, __u64 *of
     }
 
     return 0;
+}
+
+// A Quake connection request carries a Steam ticket and may be larger than anything
+// sent during a game: FF FF FF FF "connect".
+static __always_inline int is_quake_connect(const __u8 *p, void *data_end)
+{
+    if ((void *)(p + 11) > data_end)
+        return 0;
+    return p[0] == 0xff && p[1] == 0xff && p[2] == 0xff && p[3] == 0xff &&
+           p[4] == 'c' && p[5] == 'o' && p[6] == 'n' && p[7] == 'n' &&
+           p[8] == 'e' && p[9] == 'c' && p[10] == 't';
+}
+
+static __always_inline int is_oversize_udp(struct iphdr *iph, void *data_end)
+{
+    // Only the first fragment has a UDP header.
+    if (iph->protocol != IPPROTO_UDP || (iph->frag_off & bpf_htons(0x1fff)))
+        return 0;
+
+    __u32 zero = 0;
+    struct udp_limit *limit = bpf_map_lookup_elem(&udp_limit_map, &zero);
+    if (!limit || !limit->max_payload)
+        return 0;
+
+    __u32 ihl = iph->ihl * 4;
+    if (ihl < sizeof(*iph))
+        return 0;
+    struct udphdr *udp = (void *)iph + ihl;
+    if ((void *)(udp + 1) > data_end)
+        return 0;
+
+    __u16 port = bpf_ntohs(udp->dest);
+    if (port < limit->first_port || port > limit->last_port)
+        return 0;
+
+    // The real length, not the one the header claims.
+    __u64 payload = data_end - (void *)(udp + 1);
+    return payload > limit->max_payload && !is_quake_connect((__u8 *)(udp + 1), data_end);
 }
 
 SEC("xdp")
@@ -146,6 +201,17 @@ int xdp_rate_limiter(struct xdp_md *ctx)
             }
             return XDP_DROP;
         }
+    }
+
+    // Dropped before accounting like banned traffic, so such a flood does not open
+    // the smart global gate, behind which ordinary clients could be banned too.
+    if (is_oversize_udp(iph, data_end)) {
+        struct traffic_stats *dst = bpf_map_lookup_elem(&dropped_stats_map, &zero);
+        if (dst) {
+            dst->bytes += pkt_len;
+            dst->packets += 1;
+        }
+        return XDP_DROP;
     }
 
     struct traffic_stats *gst = bpf_map_lookup_elem(&global_stats_map, &zero);

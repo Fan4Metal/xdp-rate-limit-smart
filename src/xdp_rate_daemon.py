@@ -11,6 +11,9 @@ source addresses. It supports two independent rules:
    global_mbps_limit/global_pps_limit, ban sources whose own traffic exceeds
    smart_ban_min_mbps/smart_ban_min_pps for smart_ban_min_ticks ticks in a row.
 
+It also passes udp_max_payload to the BPF program, which drops larger UDP packets to
+the given ports at once and bans nobody.
+
 Started under the name xdp-bans (a symlink made by install.sh), the same file is
 a command that lists active bans and removes them.
 
@@ -375,6 +378,10 @@ class Config:
     # the summary is logged this rarely instead. 0 disables it — always use
     # summary_log_interval_seconds. Ignored under dry_run.
     idle_summary_log_interval_seconds: int = 300
+    # Drop UDP packets with a larger payload sent to these ports (first, last), without
+    # waiting for a ban. Quake connection requests always pass. 0 = off.
+    udp_max_payload: int = 0
+    udp_max_payload_ports: Tuple[int, int] = (27960, 27965)
     whitelist: Tuple[str, ...] = ("127.0.0.1",)
     dry_run: bool = False
     # Group allowed to read the statistics snapshot, which contains source IPs.
@@ -393,7 +400,7 @@ class Config:
             if not hasattr(c, k):
                 LOG.warning("Unknown config key ignored: %s", k)
                 continue
-            if k == "whitelist":
+            if k == "whitelist" or k == "udp_max_payload_ports" and isinstance(v, list):
                 v = tuple(v)
             setattr(c, k, v)
         if c.monitor_gid is not None and (type(c.monitor_gid) is not int or not 0 <= c.monitor_gid < 2**32 - 1):
@@ -407,6 +414,12 @@ class Config:
             raise ValueError("smart_ban_min_ticks must be a whole number >= 1")
         if c.smart_ban_urgent_factor != 0 and not c.smart_ban_urgent_factor >= 1:
             raise ValueError("smart_ban_urgent_factor must be 0 or >= 1")
+        if type(c.udp_max_payload) is not int or not 0 <= c.udp_max_payload <= 65507:
+            raise ValueError("udp_max_payload must be a whole number of bytes, 0 = off")
+        ports = c.udp_max_payload_ports
+        if not (isinstance(ports, tuple) and len(ports) == 2 and all(type(port) is int for port in ports)
+                and 1 <= ports[0] <= ports[1] <= 65535):
+            raise ValueError("udp_max_payload_ports must be [first, last]")
         if c.ban_seconds < 0:
             raise ValueError("ban_seconds must be >= 0")
         if c.max_bans_per_tick < 1:
@@ -473,6 +486,7 @@ class XdpRateDaemon:
         self.dropped_stats = self.open_dropped_stats(pin_dir)
         self.blacklist = BpfMap(pin_dir / "blacklist_map", 4, 8)
         self.whitelist_lpm = BpfMap(pin_dir / "whitelist_lpm_map", 8, 1)
+        self.udp_limit = self.open_udp_limit(pin_dir)
 
         self.prev_ip: Dict[bytes, Tuple[int, int]] = {}
         self.prev_global: Optional[Tuple[int, int]] = None
@@ -503,6 +517,14 @@ class XdpRateDaemon:
             return BpfMap(pin_dir / "dropped_stats_map", 4, 16, percpu=True)
         except FileNotFoundError:
             LOG.warning("dropped_stats_map not found; re-run install.sh to rebuild the BPF program and see dropped traffic")
+            return None
+
+    @staticmethod
+    def open_udp_limit(pin_dir: Path) -> Optional[BpfMap]:
+        # Missing when only the daemon was updated, see open_dropped_stats.
+        try:
+            return BpfMap(pin_dir / "udp_limit_map", 4, 8)
+        except FileNotFoundError:
             return None
 
     @staticmethod
@@ -547,6 +569,7 @@ class XdpRateDaemon:
         self.config = config
         self.config_mtime = mtime
         self.sync_whitelist()
+        self.sync_udp_limit()
         idle_every = self.config.idle_summary_log_interval_seconds
         if self.config.dry_run:
             idle_desc = "off, dry-run"
@@ -592,6 +615,19 @@ class XdpRateDaemon:
             self.whitelist_lpm.delete(key)
         if desired:
             LOG.info("Whitelist synced: %d IPv4 entries/CIDRs", len(desired))
+
+    def sync_udp_limit(self) -> None:
+        size, (first, last) = self.config.udp_max_payload, self.config.udp_max_payload_ports
+        if self.udp_limit is None:
+            if size:
+                LOG.warning("udp_max_payload has no effect: udp_limit_map not found; re-run install.sh to rebuild the BPF program")
+            return
+        # struct udp_limit: three little-endian u16 and padding
+        self.udp_limit.update(struct.pack("<I", 0),
+                              struct.pack("<HHHxx", first, last, 0 if self.config.dry_run else size))
+        if size:
+            LOG.info("UDP packets to ports %d-%d with more than %d bytes of payload are %s",
+                     first, last, size, "passed, dry-run" if self.config.dry_run else "dropped")
 
     def load_existing_bans(self) -> None:
         now_ns = time.monotonic_ns()
@@ -958,12 +994,12 @@ class XdpRateDaemon:
                             (dropped_mbps, dropped_pps))
 
         # Idle = the limiter has nothing to do: nobody banned, nobody worth banning,
-        # global gate not crossed. The moment any of that changes we fall back to the
+        # nothing dropped, global gate not crossed. The moment any of that changes we fall back to the
         # normal interval, and since the last summary is then long overdue, the first
         # tick of an event logs immediately.
         # dry_run opts out: it exists to watch the numbers while picking thresholds,
         # and until those are set the limiter is idle by definition.
-        idle = not global_exceeded and not candidates and not self.known_bans
+        idle = not global_exceeded and not candidates and not self.known_bans and not dropped_pps
         slow_mode = self.config.idle_summary_log_interval_seconds > 0 and not self.config.dry_run
         summary_interval = self.config.summary_log_interval_seconds
         if idle and slow_mode:

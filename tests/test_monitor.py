@@ -31,7 +31,7 @@ class ExportTests(unittest.TestCase):
         d.pause_ends_ns = d.pause_until = None
         d.config_path = self.directory / "config.json"
         d.config_mtime = 0
-        d.sync_whitelist = lambda: None
+        d.sync_whitelist = d.sync_udp_limit = lambda: None
 
     def ask(self, *requests):
         """Send requests to the socket and return what one tick logs about them."""

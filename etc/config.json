@@ -21,6 +21,9 @@
   "summary_log_interval_seconds": 10,
   "idle_summary_log_interval_seconds": 300,
 
+  "udp_max_payload": 0,
+  "udp_max_payload_ports": [27960, 27965],
+
   "whitelist": [
     "127.0.0.1"
   ],

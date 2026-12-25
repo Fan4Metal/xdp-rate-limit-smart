@@ -37,6 +37,40 @@ def key(ip):
     return socket.inet_aton(ip)
 
 
+class UdpLimitTests(unittest.TestCase):
+    def config(self, **settings):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "config.json"
+            path.write_text(json.dumps(settings))
+            return Config.from_json(path)
+
+    def written(self, config):
+        d = XdpRateDaemon.__new__(XdpRateDaemon)
+        d.config, d.udp_limit = config, FakeMap()
+        d.sync_udp_limit()
+        return struct.unpack("<4H", d.udp_limit.data[bytes(4)])
+
+    def test_limit_reaches_the_filter(self):
+        self.assertEqual(self.written(self.config())[2], 0)
+        on = self.config(udp_max_payload=800, udp_max_payload_ports=[27960, 27963])
+        self.assertEqual(self.written(on), (27960, 27963, 800, 0))
+        self.assertEqual(self.written(self.config(udp_max_payload=800, dry_run=True))[2], 0)
+
+    def test_bad_limits_are_rejected(self):
+        for bad in ({"udp_max_payload": -1}, {"udp_max_payload": 65508}, {"udp_max_payload": True},
+                    {"udp_max_payload": "800"}, {"udp_max_payload_ports": 27960},
+                    {"udp_max_payload_ports": [27960]}, {"udp_max_payload_ports": [27965, 27960]},
+                    {"udp_max_payload_ports": [0, 27960]}, {"udp_max_payload_ports": [27960, 65536]}):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                self.config(**bad)
+
+    def test_older_filter_without_the_map(self):
+        d = XdpRateDaemon.__new__(XdpRateDaemon)
+        d.config, d.udp_limit = Config(udp_max_payload=800), None
+        with self.assertLogs("xdp-rate-limit", "WARNING"):
+            d.sync_udp_limit()
+
+
 class BanRuleTests(unittest.TestCase):
     def setUp(self):
         d = self.daemon = XdpRateDaemon.__new__(XdpRateDaemon)
@@ -49,7 +83,7 @@ class BanRuleTests(unittest.TestCase):
         d.pause_ends_ns = d.pause_until = None
         d.last_ban_sync_ns = d.last_summary_ns = 0
         d.prev_tick_ns = 1
-        d.dropped_stats = None
+        d.dropped_stats = d.udp_limit = None
         d.reload_config = lambda force: None
         d.export_monitor = lambda *args: None
 
