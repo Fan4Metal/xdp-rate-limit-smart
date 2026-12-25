@@ -29,6 +29,7 @@ import os
 import platform
 import signal
 import socket
+import stat
 import struct
 import sys
 import tempfile
@@ -54,6 +55,20 @@ ENOTSUPP = 524
 PIN_BASE = Path("/sys/fs/bpf/xdp-rate-limit")
 BAN_SYNC_NS = 5 * 1_000_000_000
 MONITOR_DIR = Path("/run/xdp-rate-monitor")
+
+# Settings the monitoring group may change with monitor_config, and their bounds. The
+# lower ones are above what one ordinary client sends, so that a typo cannot ban everybody.
+PANEL_LIMITS = {
+    "global_mbps_limit": (0.5, 10_000),
+    "global_pps_limit": (500, 10_000_000),
+    "smart_ban_min_mbps": (0.15, 1_000),
+    "smart_ban_min_pps": (200, 1_000_000),
+    "smart_ban_min_ticks": (1, 60),
+    "ban_seconds": (10, 604_800),
+}
+# 0 switches one of these off, but not both of a pair: nothing would be banned then.
+PANEL_PAIRS = (("global_mbps_limit", "global_pps_limit"), ("smart_ban_min_mbps", "smart_ban_min_pps"))
+MAX_PAUSE_SECONDS = 3600
 
 LOG = logging.getLogger("xdp-rate-limit")
 
@@ -365,8 +380,10 @@ class Config:
     # Group allowed to read the statistics snapshot, which contains source IPs.
     # None = no export.
     monitor_gid: Optional[int] = None
-    # Let that group remove bans through a local socket. It can do nothing else there.
+    # Let that group remove bans through a local socket.
     monitor_unban: bool = False
+    # Let it also change the settings in PANEL_LIMITS and pause banning for a while.
+    monitor_config: bool = False
 
     @staticmethod
     def from_json(path: Path) -> "Config":
@@ -381,8 +398,9 @@ class Config:
             setattr(c, k, v)
         if c.monitor_gid is not None and (type(c.monitor_gid) is not int or not 0 <= c.monitor_gid < 2**32 - 1):
             raise ValueError("monitor_gid must be a numeric group id or null")
-        if type(c.monitor_unban) is not bool:
-            raise ValueError("monitor_unban must be true or false")
+        for flag in ("monitor_unban", "monitor_config"):
+            if type(getattr(c, flag)) is not bool:
+                raise ValueError(f"{flag} must be true or false")
         if c.interval_seconds <= 0:
             raise ValueError("interval_seconds must be > 0")
         if type(c.smart_ban_min_ticks) is not int or c.smart_ban_min_ticks < 1:
@@ -398,6 +416,47 @@ class Config:
         if c.idle_summary_log_interval_seconds < 0:
             raise ValueError("idle_summary_log_interval_seconds must be >= 0")
         return c
+
+
+def save_config(path: Path, settings: dict) -> None:
+    """Replace the config atomically, keeping its owner and mode. Invalid settings are not saved."""
+    path = path.resolve()
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as out:
+        tmp = Path(out.name)
+        try:
+            json.dump(settings, out, indent=2)
+            out.write("\n")
+            out.flush()
+            Config.from_json(tmp)
+            if path.exists():
+                info = path.stat()
+                os.fchown(out.fileno(), info.st_uid, info.st_gid)
+                os.fchmod(out.fileno(), stat.S_IMODE(info.st_mode))
+            os.fsync(out.fileno())
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def check_changes(changes: object, current: dict) -> dict:
+    """Settings requested by the monitoring group, or ValueError."""
+    if not isinstance(changes, dict) or not changes:
+        raise ValueError("no settings")
+    zero_allowed = {key for pair in PANEL_PAIRS for key in pair}
+    for key, value in changes.items():
+        if key not in PANEL_LIMITS:
+            raise ValueError(f"{key!r} cannot be changed from the panel")
+        low, high = PANEL_LIMITS[key]
+        whole = key in ("smart_ban_min_ticks", "ban_seconds")
+        if type(value) is not int and (whole or type(value) is not float):
+            raise ValueError(f"{key} must be a {'whole ' if whole else ''}number")
+        if not low <= value <= high and not (value == 0 and key in zero_allowed):
+            raise ValueError(f"{key} must be between {low} and {high}")
+    merged = {**current, **changes}
+    for pair in PANEL_PAIRS:
+        if changes.keys() & set(pair) and not any(merged[key] for key in pair):
+            raise ValueError(f"{pair[0]} and {pair[1]} cannot both be 0")
+    return changes
 
 
 class XdpRateDaemon:
@@ -430,6 +489,9 @@ class XdpRateDaemon:
         self.control: Optional[socket.socket] = None
         self.control_gid: Optional[int] = None
         self.last_control_error = None
+        # Kept in memory only: a restarted daemon always protects.
+        self.pause_ends_ns: Optional[int] = None
+        self.pause_until: Optional[float] = None
         self.reload_config(force=True)
         self.load_existing_bans()
 
@@ -685,9 +747,9 @@ class XdpRateDaemon:
             self.control = None
             (directory / (self.iface + ".sock")).unlink(missing_ok=True)
 
-    def serve_unban(self, directory: Path = MONITOR_DIR) -> None:
-        """Take "unban IP" requests of the monitoring group. Trouble here never stops a tick."""
-        gid = self.config.monitor_gid if self.config.monitor_unban else None
+    def serve_requests(self, directory: Path = MONITOR_DIR) -> None:
+        """Take requests of the monitoring group. Trouble here never stops a tick."""
+        gid = self.config.monitor_gid if self.config.monitor_unban or self.config.monitor_config else None
         try:
             if gid != self.control_gid:
                 self.close_control(directory)
@@ -710,26 +772,80 @@ class XdpRateDaemon:
             # Bounded, so that a flood of requests cannot hold up the limiter.
             for _ in range(64):
                 try:
-                    request = self.control.recv(64)
+                    request = self.control.recv(1024)
                 except BlockingIOError:
                     break
-                self.handle_unban(request)
+                # Saving waits for the disk, so at most one change of settings per tick.
+                if self.handle_request(request):
+                    break
             self.last_control_error = None
         except OSError as error:
             if self.last_control_error != error.errno:
-                LOG.warning("Unban requests are unavailable: %s", error)
+                LOG.warning("Requests of the monitoring panel are unavailable: %s", error)
                 self.last_control_error = error.errno
 
-    def handle_unban(self, request: bytes) -> None:
+    def handle_request(self, request: bytes) -> bool:
+        """Carry out one request. True if the config file was touched."""
+        command, _, argument = request.decode("ascii", "replace").partition(" ")
+        if command == "unban" and self.config.monitor_unban:
+            self.handle_unban(argument)
+        elif command == "pause" and self.config.monitor_config:
+            self.handle_pause(argument)
+        elif command == "set" and self.config.monitor_config:
+            self.handle_settings(argument)
+            return True
+        return False
+
+    def handle_unban(self, ip: str) -> None:
         try:
-            command, ip = request.decode("ascii").split(" ")
             key = ipaddress.IPv4Address(ip).packed
         except ValueError:
             return
-        if command == "unban" and key in self.known_bans:
+        if key in self.known_bans:
             self.blacklist.delete(key)
             self.forget_ban(key)
             LOG.info("UNBAN %s (requested by the monitoring panel)", ip)
+
+    def handle_pause(self, argument: str) -> None:
+        """Stop making new bans for some seconds, 0 = protect again. Active bans stay."""
+        if not (argument.isascii() and argument.isdigit() and len(argument) <= 5):
+            return
+        seconds = int(argument)
+        if seconds > MAX_PAUSE_SECONDS:
+            return
+        if seconds:
+            self.pause_ends_ns = time.monotonic_ns() + seconds * 1_000_000_000
+            self.pause_until = round(time.time() + seconds, 1)
+            LOG.warning("PAUSED for %ds, no new bans (requested by the monitoring panel)", seconds)
+        elif self.pause_ends_ns is not None:
+            self.resume("requested by the monitoring panel")
+
+    def resume(self, reason: str) -> None:
+        self.pause_ends_ns = self.pause_until = None
+        LOG.warning("RESUMED, bans are made again (%s)", reason)
+
+    def paused(self, now_ns: int) -> bool:
+        if self.pause_ends_ns is not None and now_ns >= self.pause_ends_ns:
+            self.resume("the pause is over")
+        return self.pause_ends_ns is not None
+
+    def handle_settings(self, argument: str) -> None:
+        try:
+            changes = check_changes(json.loads(argument), vars(self.config))
+            # Change the file, not our copy of it: it may hold keys unknown to this version.
+            stored = json.loads(self.config_path.read_text(encoding="utf-8"))
+            save_config(self.config_path, {**stored, **changes})
+        except Exception as error:  # including whatever a half-edited file may cause
+            LOG.warning("Settings from the monitoring panel rejected: %s: %s", type(error).__name__, error)
+            return
+        LOG.warning("Settings changed by the monitoring panel: %s", json.dumps(changes))
+        # The file may have been replaced within the resolution of its mtime.
+        self.config_mtime = None
+        self.reload_config()
+
+    def panel_settings(self) -> dict:
+        shown = (*PANEL_LIMITS, "smart_ban_urgent_factor", "smart_global_enabled")
+        return {key: getattr(self.config, key) for key in shown}
 
     def banned(self, now_ns: int, limit: int = 100) -> List[dict]:
         """The latest bans, newest first, for the snapshot."""
@@ -755,7 +871,9 @@ class XdpRateDaemon:
                 "elapsed": elapsed_s, "pass": passed,
                 "drop": dropped if self.dropped_stats is not None else None,
                 "dry_run": self.config.dry_run, "bans": len(self.known_bans),
-                "banned": self.banned(time.monotonic_ns()), "unban": self.control is not None,
+                "banned": self.banned(time.monotonic_ns()), "unban": self.control is not None and self.config.monitor_unban,
+                "config": self.control is not None and self.config.monitor_config,
+                "settings": self.panel_settings(), "limits": PANEL_LIMITS, "paused_until": self.pause_until,
                 "new_bans": bans_done, "active_sources": len(rates),
                 "scan_limited": len(self.prev_ip) >= self.config.max_scan_entries,
                 "sources": {r.ip: [round(r.mbps, 6), round(r.pps, 2)] for r in rates[:128]},
@@ -795,7 +913,8 @@ class XdpRateDaemon:
 
         self.cleanup_expired_bans(now_ns)
         self.forget_removed_bans(now_ns)
-        self.serve_unban()
+        self.serve_requests()
+        paused = self.paused(now_ns)
 
         global_mbps, global_pps = self.read_global_rate(elapsed_s)
         dropped_mbps, dropped_pps = self.read_dropped_rate(elapsed_s)
@@ -825,7 +944,7 @@ class XdpRateDaemon:
         ordered = sorted(candidates.values(), key=lambda x: (x[0].mbps, x[0].pps), reverse=True)
         bans_done = 0
         for r, reason in ordered:
-            if bans_done >= self.config.max_bans_per_tick:
+            if paused or bans_done >= self.config.max_bans_per_tick:
                 break
             if self.ban(r, reason, now_ns):
                 bans_done += 1

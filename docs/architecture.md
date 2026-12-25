@@ -221,6 +221,7 @@ tick():
   elapsed_s = (now - prev_tick) monotonic
   cleanup_expired_bans(now)           # remove & log UNBAN for lapsed bans
   forget_removed_bans(now)            # every 5 s: bans deleted from the map by xdp-bans
+  serve_requests()                    # unban, set, pause from the monitoring group
   global_mbps, global_pps = read_global_rate(elapsed_s)
   dropped_mbps, dropped_pps = read_dropped_rate(elapsed_s)   # log only
   rates = read_rates(elapsed_s)       # per-IP deltas → Mbps/PPS, sorted desc
@@ -232,7 +233,7 @@ tick():
           if r over smart_ban_min_* for smart_ban_min_ticks ticks in a row
              (one tick if global is smart_ban_urgent_factor times over its limit):
               candidates.setdefault(r, "smart-global")
-  for r in candidates sorted by rate desc, up to max_bans_per_tick:
+  for r in candidates sorted by rate desc, up to max_bans_per_tick, none while paused:
       ban(r)
   idle = no candidates and no active bans and global gate not crossed
   every summary_log_interval_seconds

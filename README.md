@@ -693,6 +693,30 @@ default. The daemon then listens on the local socket `/run/xdp-rate-monitor/IFAC
 lift any ban, but cannot ban, change limits or the whitelist, or stop the filter. A
 source that still exceeds the limits is banned again. Every removal is logged.
 
+`"monitor_config": true`, also off by default, lets the group tune the filter through the
+same socket. Whoever can write to it can then weaken the protection, so enable it only for
+people who may do that. Two more requests are accepted, and each one is logged:
+
+- `set {"global_mbps_limit": 5, "ban_seconds": 600}` changes settings in
+  `/etc/xdp-rate-limit/config.json`, for every interface and without a restart. Active
+  bans keep their time. The file is rewritten with standard indentation, all other keys
+  are kept. An invalid value rejects the whole request.
+- `pause 900` stops making new bans for that many seconds, up to 3600, on this interface
+  only. Use it before a large download on the host. Active bans stay. `pause 0` ends it
+  early, and a restarted daemon always protects.
+
+| Setting | Allowed values |
+| --- | --- |
+| `global_mbps_limit` | 0.5–10000 or 0 |
+| `global_pps_limit` | 500–10000000 or 0 |
+| `smart_ban_min_mbps` | 0.15–1000 or 0 |
+| `smart_ban_min_pps` | 200–1000000 or 0 |
+| `smart_ban_min_ticks` | 1–60 |
+| `ban_seconds` | 10–604800 |
+
+`0` switches a threshold off, but not both the Mbps and the PPS one of a pair. The
+whitelist, `dry_run`, permissions and everything else can only be changed on the host.
+
 Version 1 includes Unix `time`, configured `interval`, actual `elapsed` seconds,
 `pass` and `drop` pairs [Mbps, PPS] for non-whitelisted IPv4. `drop: null` signals
 an old BPF object. `sources` contains the first 128 active PASS addresses by Mbps
@@ -702,5 +726,8 @@ daemon work through ban processing, excluding sleep and export. `bans` and
 `new_bans` include simulations when `dry_run` is set. `banned` lists the 100 latest bans,
 newest first: `ip`, Unix `since` and `until`, `reason`, `mbps` and `pps` at the moment
 of the ban. `until: null` is a permanent ban, other empty fields mean that the ban is
-older than the daemon process. `unban` tells whether the socket is open. Tests on Linux run with
+older than the daemon process. `unban` and `config` tell which requests are accepted.
+`settings` holds the current values of the settings above, `smart_ban_urgent_factor` and
+`smart_global_enabled`, `limits` their allowed ranges. `paused_until` is the Unix time when
+a pause ends, or null. Tests on Linux run with
 `python3 -m unittest discover -s tests`.

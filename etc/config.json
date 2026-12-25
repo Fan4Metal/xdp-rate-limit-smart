@@ -27,5 +27,6 @@
 
   "monitor_gid": null,
   "monitor_unban": false,
+  "monitor_config": false,
   "dry_run": false
 }

@@ -226,6 +226,7 @@ tick():
   elapsed_s = (now - prev_tick) по монотонным часам
   cleanup_expired_bans(now)           # удалить и залогировать UNBAN для истёкших банов
   forget_removed_bans(now)            # раз в 5 с: баны, удалённые из карты командой xdp-bans
+  serve_requests()                    # запросы unban, set, pause от группы мониторинга
   global_mbps, global_pps = read_global_rate(elapsed_s)
   dropped_mbps, dropped_pps = read_dropped_rate(elapsed_s)   # только для лога
   rates = read_rates(elapsed_s)       # дельты по IP → Mbps/PPS, сортировка по убыванию
@@ -237,7 +238,7 @@ tick():
           если r выше smart_ban_min_* smart_ban_min_ticks тиков подряд
              (один тик, если global выше порога в smart_ban_urgent_factor раз):
               candidates.setdefault(r, "smart-global")
-  for r из candidates по убыванию скорости, не более max_bans_per_tick:
+  for r из candidates по убыванию скорости, не более max_bans_per_tick, во время паузы ни одного:
       ban(r)
   idle = нет candidates, нет активных банов, глобальный гейт не перейдён
   раз в summary_log_interval_seconds

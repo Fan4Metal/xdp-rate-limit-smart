@@ -2,19 +2,14 @@
 from dataclasses import asdict
 import ipaddress
 import json
-import os
 from pathlib import Path
-import stat
 import sys
-import tempfile
 
-from .xdp_rate_daemon import Config
+from .xdp_rate_daemon import Config, save_config
 
 
 def configure(path, template, ssh_ip=""):
-    path = path.resolve()
-    existing = path.exists()
-    if existing:
+    if path.exists():
         Config.from_json(path)
         original = json.loads(path.read_text(encoding="utf-8"))
         # Preserve the effective policy even if the packaged example changes.
@@ -32,21 +27,7 @@ def configure(path, template, ssh_ip=""):
                 settings["whitelist"].append(address)
                 print("Added current SSH client to whitelist:", address)
 
-    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as out:
-        tmp = Path(out.name)
-        try:
-            json.dump(settings, out, indent=2)
-            out.write("\n")
-            out.flush()
-            Config.from_json(tmp)
-            if existing:
-                info = path.stat()
-                os.fchown(out.fileno(), info.st_uid, info.st_gid)
-                os.fchmod(out.fileno(), stat.S_IMODE(info.st_mode))
-            os.fsync(out.fileno())
-            os.replace(tmp, path)
-        finally:
-            tmp.unlink(missing_ok=True)
+    save_config(path, settings)
     return True
 
 

@@ -6,7 +6,7 @@ import tempfile
 import time
 import unittest
 
-from src.xdp_rate_daemon import Config, Rate, XdpRateDaemon
+from src.xdp_rate_daemon import LOG, Config, Rate, XdpRateDaemon
 
 
 @unittest.skipUnless(hasattr(os, "fchown"), "Linux snapshot permissions")
@@ -24,9 +24,24 @@ class ExportTests(unittest.TestCase):
         d.known_bans = {b"test": 0}
         d.ban_info = {}
         d.control = d.control_gid = d.last_control_error = None
+        self.addCleanup(lambda: d.close_control(self.directory))
         d.prev_ip = {}
         d.last_export_error = None
         d.monitor_path = None
+        d.pause_ends_ns = d.pause_until = None
+        d.config_path = self.directory / "config.json"
+        d.config_mtime = 0
+        d.sync_whitelist = lambda: None
+
+    def ask(self, *requests):
+        """Send requests to the socket and return what one tick logs about them."""
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as client:
+            for text in requests:
+                client.sendto(text, str(self.directory / "eth0.sock"))
+        with self.assertLogs("xdp-rate-limit", level="INFO") as logs:
+            LOG.info("tick")
+            self.daemon.serve_requests(self.directory)
+        return [r.getMessage() for r in logs.records[1:]]
 
     def publish(self):
         rates = [Rate(b"", f"192.0.2.{i}", 1, 200, 125000, 200) for i in range(150)]
@@ -70,30 +85,95 @@ class ExportTests(unittest.TestCase):
         d.known_bans = {first: 0, second: 0}
         d.ban_info = {first: (5.0, "smart-global", 1, 1)}
         d.blacklist = Blacklist(d.known_bans)
-        d.serve_unban(self.directory)
+        d.serve_requests(self.directory)
         self.assertFalse(sock.exists())
         d.config.monitor_unban = True
-        d.serve_unban(self.directory)
+        d.serve_requests(self.directory)
         self.assertEqual(sock.stat().st_mode & 0o777, 0o660)
-        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as client:
-            for text in (b"", b"\xff", b"unban", b"unban 192.0.2.1 x", b"ban 192.0.2.2", b"unban 192.0.2.300",
-                         b"unban 192.0.2.9", b"unban ../eth0", b"unban 192.0.2.1"):
-                client.sendto(text, str(sock))
-            with self.assertLogs("xdp-rate-limit", level="INFO") as logs:
-                d.serve_unban(self.directory)
-        self.assertEqual([r.getMessage() for r in logs.records],
+        self.assertEqual(self.ask(b"", b"\xff", b"unban", b"unban 192.0.2.1 x", b"ban 192.0.2.2", b"unban 192.0.2.300",
+                                  b"unban 192.0.2.9", b"unban ../eth0", b"pause 60", b'set {"ban_seconds": 60}',
+                                  b"unban 192.0.2.1"),
                          ["UNBAN 192.0.2.1 (requested by the monitoring panel)"])
         self.assertEqual((list(d.known_bans), list(d.blacklist), d.ban_info), ([second], [second], {}))
+        self.assertFalse(d.config_path.exists())
         d.config.monitor_gid = None
-        d.serve_unban(self.directory)
+        d.serve_requests(self.directory)
         self.assertFalse(sock.exists())
+
+    def test_settings_requests(self):
+        d = self.daemon
+        stored = {"monitor_gid": os.getgid(), "monitor_config": True, "global_mbps_limit": 3.0, "smart_ban_min_mbps": .25,
+                  "ban_seconds": 0, "whitelist": ["192.0.2.7"], "future_key": 1}
+        d.config_path.write_text(json.dumps(stored))
+        d.config_path.chmod(0o640)
+        with self.assertLogs("xdp-rate-limit"):
+            d.reload_config(force=True)
+        d.serve_requests(self.directory)
+        d.known_bans = {socket.inet_aton("192.0.2.1"): 0}
+        before = d.config_path.read_bytes()
+        for request in (b"set", b"set {", b"set []", b"set {}", b"set " + b"[" * 1000, b'set {"whitelist": []}',
+                        b'set {"monitor_unban": true}', b'set {"dry_run": true}', b'set {"future_key": 2}',
+                        b'set {"global_mbps_limit": "5"}', b'set {"global_mbps_limit": true}',
+                        b'set {"global_mbps_limit": NaN}', b'set {"global_mbps_limit": Infinity}',
+                        b'set {"global_mbps_limit": 0.1}', b'set {"global_mbps_limit": 0}',
+                        b'set {"smart_ban_min_mbps": 0, "smart_ban_min_pps": 0}', b'set {"smart_ban_min_pps": 35}',
+                        b'set {"smart_ban_min_ticks": 0}', b'set {"smart_ban_min_ticks": 2.5}',
+                        b'set {"ban_seconds": 0}', b'set {"ban_seconds": 60.5}',
+                        b'set {"global_mbps_limit": 5, "ban_seconds": 1}'):
+            log = self.ask(request)
+            self.assertEqual(len(log), 1, request)
+            self.assertIn("rejected", log[0], request)
+        self.assertEqual(self.ask(b"unban 192.0.2.1"), [])
+        self.assertEqual(d.config_path.read_bytes(), before)
+
+        # One change per tick, the next request waits.
+        first = self.ask(b'set {"global_mbps_limit": 5, "smart_ban_min_mbps": 0, "smart_ban_min_pps": 350}',
+                         b'set {"ban_seconds": 600}')
+        self.assertTrue(any("Settings changed" in line for line in first), first)
+        self.assertEqual((d.config.global_mbps_limit, d.config.smart_ban_min_pps, d.config.ban_seconds), (5, 350, 0))
+        self.ask()
+        self.assertEqual(json.loads(d.config_path.read_bytes()),
+                         {**stored, "global_mbps_limit": 5, "smart_ban_min_mbps": 0, "smart_ban_min_pps": 350,
+                          "ban_seconds": 600})
+        self.assertEqual(d.config_path.stat().st_mode & 0o777, 0o640)
+        self.publish()
+        data = json.loads(self.path.read_bytes())
+        self.assertEqual((data["unban"], data["config"], data["paused_until"]), (False, True, None))
+        self.assertEqual(data["settings"], {
+            "global_mbps_limit": 5, "global_pps_limit": 0, "smart_ban_min_mbps": 0, "smart_ban_min_pps": 350,
+            "smart_ban_min_ticks": 1, "ban_seconds": 600, "smart_ban_urgent_factor": 20, "smart_global_enabled": True})
+        self.assertEqual(data["limits"]["smart_ban_min_ticks"], [1, 60])
+
+        # An edit in progress is not overwritten.
+        for text in ("{", "[]", '{"interval_seconds": "1"}'):
+            d.config_path.write_text(text)
+            self.assertIn("rejected", self.ask(b'set {"ban_seconds": 900}')[0])
+            self.assertEqual((d.config_path.read_text(), d.config.ban_seconds), (text, 600))
+        self.assertEqual({p.name for p in self.directory.iterdir()}, {"config.json", "eth0.json", "eth0.sock"})
+
+    def test_pause_requests(self):
+        d = self.daemon
+        d.config.monitor_config = True
+        d.serve_requests(self.directory)
+        self.assertEqual(self.ask(b"pause", b"pause -5", b"pause 3601", b"pause 1e3", b"pause 99999999", b"pause 0"), [])
+        self.assertFalse(d.paused(time.monotonic_ns()))
+        self.assertIn("PAUSED for 900s", self.ask(b"pause 900")[0])
+        self.publish()
+        self.assertAlmostEqual(json.loads(self.path.read_bytes())["paused_until"], time.time() + 900, delta=2)
+        self.assertTrue(d.paused(time.monotonic_ns()))
+        self.assertIn("RESUMED", self.ask(b"pause 0")[0])
+        self.assertFalse(d.paused(time.monotonic_ns()))
+        self.ask(b"pause 900")
+        with self.assertLogs("xdp-rate-limit", level="WARNING"):
+            self.assertFalse(d.paused(time.monotonic_ns() + 901 * 10**9))
+        self.assertIsNone(d.pause_until)
 
     def test_unban_socket_trouble_is_not_fatal(self):
         self.daemon.config.monitor_unban = True
         (self.directory / "eth0.sock").mkdir()
         with self.assertLogs("xdp-rate-limit", level="WARNING") as logs:
-            self.daemon.serve_unban(self.directory)
-            self.daemon.serve_unban(self.directory)
+            self.daemon.serve_requests(self.directory)
+            self.daemon.serve_requests(self.directory)
         self.assertEqual(len(logs.records), 1)
 
     def test_optional_and_nonfatal(self):
@@ -109,10 +189,11 @@ class ExportTests(unittest.TestCase):
         self.assertTrue(self.path.is_dir())
         self.assertEqual(list(self.directory.iterdir()), [self.path])
 
-    def test_invalid_unban_flag(self):
-        self.path.write_text('{"monitor_unban": 1}')
-        with self.assertRaises(ValueError):
-            Config.from_json(self.path)
+    def test_invalid_flags(self):
+        for flag in ("monitor_unban", "monitor_config"):
+            self.path.write_text(json.dumps({flag: 1}))
+            with self.assertRaises(ValueError):
+                Config.from_json(self.path)
 
     def test_invalid_group(self):
         for value in (True, -1, 4294967295, "admin"):

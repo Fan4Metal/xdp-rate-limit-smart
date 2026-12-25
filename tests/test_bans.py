@@ -45,7 +45,8 @@ class BanRuleTests(unittest.TestCase):
         d.known_bans = {}
         d.smart_streak = {}
         d.ban_info = {}
-        d.serve_unban = lambda: None
+        d.serve_requests = lambda: None
+        d.pause_ends_ns = d.pause_until = None
         d.last_ban_sync_ns = d.last_summary_ns = 0
         d.prev_tick_ns = 1
         d.dropped_stats = None
@@ -85,6 +86,16 @@ class BanRuleTests(unittest.TestCase):
         self.assertEqual(self.tick(1, _1=25, _2=2), ["192.0.2.1"])
         self.daemon.config.smart_ban_min_ticks = 1
         self.assertEqual(self.tick(3.1, _2=2), ["192.0.2.1", "192.0.2.2"])
+
+    def test_pause_makes_no_new_bans(self):
+        self.daemon.config.per_ip_mbps_limit = 20
+        self.assertEqual(self.tick(90, _1=2), ["192.0.2.1"])
+        self.daemon.pause_ends_ns = time.monotonic_ns() + 60 * SECOND
+        self.assertEqual(self.tick(90, _2=2, _3=25), ["192.0.2.1"])
+        self.assertEqual(list(self.daemon.known_bans), [key("192.0.2.1")])
+        self.daemon.pause_ends_ns = time.monotonic_ns()
+        self.assertEqual(self.tick(90, _2=2), ["192.0.2.1", "192.0.2.2"])
+        self.assertIsNone(self.daemon.pause_ends_ns)
 
     def test_manual_removal_is_noticed(self):
         self.daemon.known_bans = {key("192.0.2.1"): 9000 * SECOND, key("192.0.2.2"): 9000 * SECOND}
