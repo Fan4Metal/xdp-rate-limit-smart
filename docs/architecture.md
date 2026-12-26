@@ -93,7 +93,7 @@ and pinned under `/sys/fs/bpf/xdp-rate-limit/<iface>/` by the loader.
 | --- | --- | --- | --- | --- | --- |
 | `stats_map` | `LRU_PERCPU_HASH` (262144) | `u32` src IPv4, **network order** | `traffic_stats {u64 bytes, u64 packets}` | XDP | daemon |
 | `global_stats_map` | `PERCPU_ARRAY` (1) | `u32` index `0` | `traffic_stats` | XDP | daemon |
-| `dropped_stats_map` | `PERCPU_ARRAY` (1) | `u32` index `0` | `traffic_stats` | XDP | daemon |
+| `dropped_stats_map` | `PERCPU_ARRAY` (2) | `u32` index: `0` all drops, `1` those by size | `traffic_stats` | XDP | daemon |
 | `blacklist_map` | `HASH` (262144) | `u32` src IPv4, network order | `ban_value {u64 expires_ns}` | daemon | XDP |
 | `whitelist_lpm_map` | `LPM_TRIE` (4096) | `ipv4_lpm_key {u32 prefixlen, u32 addr}` | `u8` | daemon | XDP |
 | `udp_limit_map` | `ARRAY` (1) | `u32` index `0` | `udp_limit {u16 first_port, last_port, max_payload, unused}` | daemon | XDP |
@@ -134,6 +134,7 @@ fixed decision sequence:
 5. Size limit (only with udp_max_payload set):
    └─ UDP to one of the ports, payload above the limit, not a Quake "connect" → XDP_DROP
       dropped_stats_map[0].bytes  += frame_len ;  .packets += 1
+      dropped_stats_map[1].bytes  += frame_len ;  .packets += 1
 
 6. Accounting (only reached if the packet is going to PASS):
    ├─ global_stats_map[0].bytes   += frame_len ;  .packets += 1

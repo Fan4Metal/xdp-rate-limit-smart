@@ -97,7 +97,7 @@ systemd + `src/xdp-rate-limit-wrapper`.
 | --- | --- | --- | --- | --- | --- |
 | `stats_map` | `LRU_PERCPU_HASH` (262144) | `u32` src IPv4, **сетевой порядок** | `traffic_stats {u64 bytes, u64 packets}` | XDP | демон |
 | `global_stats_map` | `PERCPU_ARRAY` (1) | `u32` индекс `0` | `traffic_stats` | XDP | демон |
-| `dropped_stats_map` | `PERCPU_ARRAY` (1) | `u32` индекс `0` | `traffic_stats` | XDP | демон |
+| `dropped_stats_map` | `PERCPU_ARRAY` (2) | `u32` индекс: `0` всё отброшенное, `1` отброшенное по размеру | `traffic_stats` | XDP | демон |
 | `blacklist_map` | `HASH` (262144) | `u32` src IPv4, сетевой порядок | `ban_value {u64 expires_ns}` | демон | XDP |
 | `whitelist_lpm_map` | `LPM_TRIE` (4096) | `ipv4_lpm_key {u32 prefixlen, u32 addr}` | `u8` | демон | XDP |
 | `udp_limit_map` | `ARRAY` (1) | `u32` индекс `0` | `udp_limit {u16 first_port, last_port, max_payload, unused}` | демон | XDP |
@@ -138,6 +138,7 @@ NIC, либо в generic-хуке как запасной вариант). Дл�
 5. Ограничение размера (только при заданном udp_max_payload):
    └─ UDP на один из портов, данных больше порога, не запрос Quake "connect" → XDP_DROP
       dropped_stats_map[0].bytes  += frame_len ;  .packets += 1
+      dropped_stats_map[1].bytes  += frame_len ;  .packets += 1
 
 6. Учёт (достижим, только если пакет будет PASS):
    ├─ global_stats_map[0].bytes   += frame_len ;  .packets += 1

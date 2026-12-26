@@ -45,7 +45,7 @@ class ExportTests(unittest.TestCase):
 
     def publish(self):
         rates = [Rate(b"", f"192.0.2.{i}", 1, 200, 125000, 200) for i in range(150)]
-        self.daemon.export_monitor(1, rates, 1, (5, 800), (12, 4000), self.directory)
+        self.daemon.export_monitor(1, rates, 1, (5, 800), (12, 4000), (11, 3500), self.directory)
 
     def test_snapshot(self):
         self.publish()
@@ -53,6 +53,7 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(self.path.stat().st_mode & 0o777, 0o640)
         self.assertEqual(data["pass"], [5, 800])
         self.assertEqual(data["drop"], [12, 4000])
+        self.assertEqual(data["drop_oversize"], [11, 3500])
         self.assertEqual(data["active_sources"], 150)
         self.assertEqual(len(data["sources"]), 128)
         self.daemon.dropped_stats = None

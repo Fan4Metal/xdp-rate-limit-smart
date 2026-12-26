@@ -23,6 +23,9 @@ class FakeMap:
     def items(self, max_keys=0):
         return list(self.data.items())
 
+    def lookup(self, key):
+        return self.data.get(key)
+
     def update(self, key, value):
         self.data[key] = value
 
@@ -120,6 +123,20 @@ class BanRuleTests(unittest.TestCase):
         self.assertEqual(self.tick(1, _1=25, _2=2), ["192.0.2.1"])
         self.daemon.config.smart_ban_min_ticks = 1
         self.assertEqual(self.tick(3.1, _2=2), ["192.0.2.1", "192.0.2.2"])
+
+    def test_oversize_drops_are_counted_apart(self):
+        d = self.daemon
+        self.assertIsNone(d.read_oversize_rate(1))
+        d.prev_oversize, d.dropped_stats = None, FakeMap()
+        d.unpack_stats = lambda raw: struct.unpack("<QQ", raw)
+        # A BPF program from before this counter has only the total.
+        d.dropped_stats.update(bytes(4), struct.pack("<QQ", 9, 9))
+        self.assertIsNone(d.read_oversize_rate(1))
+        second = struct.pack("<I", 1)
+        d.dropped_stats.update(second, struct.pack("<QQ", 1000, 10))
+        self.assertEqual(d.read_oversize_rate(1), (0, 0))
+        d.dropped_stats.update(second, struct.pack("<QQ", 251000, 210))
+        self.assertEqual(d.read_oversize_rate(2), (1, 100))
 
     def test_pause_makes_no_new_bans(self):
         self.daemon.config.per_ip_mbps_limit = 20

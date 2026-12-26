@@ -342,7 +342,8 @@ the XDP program itself, from the first one on. `0`, the default, switches the ru
   because the Steam ticket in them can be large. They are counted and can lead to a ban
   like any other traffic.
 - Nobody is banned by this rule, and the dropped packets do not open the global gate.
-  They are part of `dropped=` in the [log summary](#logs).
+  They are part of `dropped=` in the [log summary](#logs), and the snapshot for the
+  monitoring panel has them separately too.
 - Whitelisted sources are not limited. Fragments after the first have no port and are
   left to the ban rules. Under `dry_run` nothing is dropped.
 - Floods of small packets are not affected, they are left to the ban rules.
@@ -751,7 +752,8 @@ whitelist, `dry_run`, permissions and everything else can only be changed on the
 
 Version 1 includes Unix `time`, configured `interval`, actual `elapsed` seconds,
 `pass` and `drop` pairs [Mbps, PPS] for non-whitelisted IPv4. `drop: null` signals
-an old BPF object. `sources` contains the first 128 active PASS addresses by Mbps
+an old BPF object. `drop_oversize` is the part of `drop` stopped by `udp_max_payload`, null
+if the BPF object is older than this counter. `sources` contains the first 128 active PASS addresses by Mbps
 with the same rate pairs. `active_sources` counts usable deltas (new sources need
 two observations). `scan_limited` flags a possible scan cap. `tick_ms` measures
 daemon work through ban processing, excluding sleep and export. `bans` and

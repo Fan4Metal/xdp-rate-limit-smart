@@ -59,11 +59,11 @@ struct {
 } global_stats_map SEC(".maps");
 
 struct {
-    // Same layout as global_stats_map, but for packets dropped by the blacklist
-    // or by the limit on the size of UDP packets.
-    // Informational only: the daemon logs it and never bases a ban on it.
+    // Same layout as global_stats_map, but for dropped packets. Index 0: all of them,
+    // index 1: the part dropped by the limit on the size of UDP packets.
+    // Informational only: the daemon reports it and never bases a ban on it.
     __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
-    __uint(max_entries, 1);
+    __uint(max_entries, 2);
     __type(key, __u32);
     __type(value, struct traffic_stats);
 } dropped_stats_map SEC(".maps");
@@ -152,6 +152,15 @@ static __always_inline int is_oversize_udp(struct iphdr *iph, void *data_end)
     return payload > limit->max_payload && !is_quake_connect((__u8 *)(udp + 1), data_end);
 }
 
+static __always_inline void count_dropped(__u32 index, __u64 pkt_len)
+{
+    struct traffic_stats *dst = bpf_map_lookup_elem(&dropped_stats_map, &index);
+    if (dst) {
+        dst->bytes += pkt_len;
+        dst->packets += 1;
+    }
+}
+
 SEC("xdp")
 int xdp_rate_limiter(struct xdp_md *ctx)
 {
@@ -194,11 +203,7 @@ int xdp_rate_limiter(struct xdp_md *ctx)
     if (ban) {
         __u64 now = bpf_ktime_get_ns();
         if (ban->expires_ns == 0 || ban->expires_ns > now) {
-            struct traffic_stats *dst = bpf_map_lookup_elem(&dropped_stats_map, &zero);
-            if (dst) {
-                dst->bytes += pkt_len;
-                dst->packets += 1;
-            }
+            count_dropped(0, pkt_len);
             return XDP_DROP;
         }
     }
@@ -206,11 +211,8 @@ int xdp_rate_limiter(struct xdp_md *ctx)
     // Dropped before accounting like banned traffic, so such a flood does not open
     // the smart global gate, behind which ordinary clients could be banned too.
     if (is_oversize_udp(iph, data_end)) {
-        struct traffic_stats *dst = bpf_map_lookup_elem(&dropped_stats_map, &zero);
-        if (dst) {
-            dst->bytes += pkt_len;
-            dst->packets += 1;
-        }
+        count_dropped(0, pkt_len);
+        count_dropped(1, pkt_len);
         return XDP_DROP;
     }
 

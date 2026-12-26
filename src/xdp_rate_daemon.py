@@ -491,6 +491,7 @@ class XdpRateDaemon:
         self.prev_ip: Dict[bytes, Tuple[int, int]] = {}
         self.prev_global: Optional[Tuple[int, int]] = None
         self.prev_dropped: Optional[Tuple[int, int]] = None
+        self.prev_oversize: Optional[Tuple[int, int]] = None
         self.prev_tick_ns: Optional[int] = None
         self.known_bans: Dict[bytes, int] = {}
         # When, why and at what rate: only for bans made by this process.
@@ -759,6 +760,16 @@ class XdpRateDaemon:
         self.prev_dropped = cur
         return self.total_rate(cur, prev, elapsed_s)
 
+    def read_oversize_rate(self, elapsed_s: float) -> Optional[Tuple[float, float]]:
+        """The part of the dropped traffic stopped by udp_max_payload. None if the BPF
+        program is older than this counter and has only the total."""
+        raw = self.dropped_stats.lookup(struct.pack("<I", 1)) if self.dropped_stats is not None else None
+        if raw is None:
+            return None
+        cur, prev = self.unpack_stats(raw), self.prev_oversize
+        self.prev_oversize = cur
+        return self.total_rate(cur, prev, elapsed_s)
+
     @staticmethod
     def over(value: float, limit: float) -> bool:
         return limit > 0 and value >= limit
@@ -898,6 +909,7 @@ class XdpRateDaemon:
 
     def export_monitor(self, elapsed_s: float, rates: List[Rate], bans_done: int,
                        passed: Tuple[float, float], dropped: Tuple[float, float],
+                       oversize: Optional[Tuple[float, float]],
                        directory: Path = MONITOR_DIR) -> None:
         # Reuse the sorted scan. Never make a slow reader or a failed export
         # a prerequisite for applying bans.
@@ -910,6 +922,7 @@ class XdpRateDaemon:
                 "version": 1, "time": time.time(), "interval": self.config.interval_seconds,
                 "elapsed": elapsed_s, "pass": passed,
                 "drop": dropped if self.dropped_stats is not None else None,
+                "drop_oversize": oversize,
                 "dry_run": self.config.dry_run, "bans": len(self.known_bans),
                 "banned": self.banned(time.monotonic_ns()), "banned_ips": self.banned_ips(),
                 "unban": self.control is not None and self.config.monitor_unban,
@@ -946,6 +959,7 @@ class XdpRateDaemon:
             self.prev_tick_ns = now_ns
             self.read_global_rate(1.0)
             self.read_dropped_rate(1.0)
+            self.read_oversize_rate(1.0)
             self.read_rates(1.0)
             return
 
@@ -959,6 +973,7 @@ class XdpRateDaemon:
 
         global_mbps, global_pps = self.read_global_rate(elapsed_s)
         dropped_mbps, dropped_pps = self.read_dropped_rate(elapsed_s)
+        oversize = self.read_oversize_rate(elapsed_s)
         rates = self.read_rates(elapsed_s)
 
         candidates: Dict[bytes, Tuple[Rate, str]] = {}
@@ -991,7 +1006,7 @@ class XdpRateDaemon:
                 bans_done += 1
 
         self.export_monitor(elapsed_s, rates, bans_done, (global_mbps, global_pps),
-                            (dropped_mbps, dropped_pps))
+                            (dropped_mbps, dropped_pps), oversize)
 
         # Idle = the limiter has nothing to do: nobody banned, nobody worth banning,
         # nothing dropped, global gate not crossed. The moment any of that changes we fall back to the

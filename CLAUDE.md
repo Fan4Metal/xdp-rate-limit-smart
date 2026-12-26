@@ -56,7 +56,7 @@ systemd xdp-rate-limit@IFACE.service
   (`xdp_rate_limiter`). Per packet, in order: parse eth (incl. up to 2 VLAN tags),
   IPv4 only; **whitelist** (LPM trie) → PASS; **blacklist** (hash) → bump
   the dropped counter, DROP; **size limit** (`udp_max_payload`, off by default) → same
-  counter, DROP; otherwise bump per-CPU global and per-source counters,
+  counter and one of its own, DROP; otherwise bump per-CPU global and per-source counters,
   PASS. Six maps:
   `stats_map` (LRU per-CPU hash, keyed by network-order IPv4), `global_stats_map`
   and `dropped_stats_map` (per-CPU arrays; the latter is log-only), `blacklist_map` (hash, value = `expires_ns`), `whitelist_lpm_map`
