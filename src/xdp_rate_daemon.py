@@ -381,7 +381,7 @@ class Config:
     # Drop UDP packets with a larger payload sent to these ports (first, last), without
     # waiting for a ban. Quake connection requests always pass. 0 = off.
     udp_max_payload: int = 0
-    udp_max_payload_ports: Tuple[int, int] = (27960, 27965)
+    udp_max_payload_ports: Tuple[int, int] = (27960, 27975)
     whitelist: Tuple[str, ...] = ("127.0.0.1",)
     dry_run: bool = False
     # Group allowed to read the statistics snapshot, which contains source IPs.

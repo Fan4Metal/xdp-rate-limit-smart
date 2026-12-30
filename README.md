@@ -146,7 +146,7 @@ sudo nano /etc/xdp-rate-limit/config.json
 
 ### Recommended configuration
 
-A configuration for a Quake Live server with game ports 27960–27965,
+A configuration for a Quake Live server with game ports 27960–27975,
 [tested by real attacks](#results-on-real-attacks):
 
 ```json
@@ -154,7 +154,7 @@ A configuration for a Quake Live server with game ports 27960–27965,
   "interval_seconds": 1.0,
 
   "udp_max_payload": 800,
-  "udp_max_payload_ports": [27960, 27965],
+  "udp_max_payload_ports": [27960, 27975],
 
   "smart_global_enabled": true,
   "global_mbps_limit": 3.0,
@@ -203,7 +203,7 @@ the table below, and an update keeps whatever is in the file.
 | --- | --- | --- | --- |
 | `interval_seconds` | `1.0` | `1.0` | Rates are measured and bans are made once per second. |
 | `udp_max_payload` | `0` (off) | `800` | UDP packets with more than 800 bytes of data are dropped at once, without a ban. Players' packets have at most 465 bytes, those of large-packet floods 900–1400. |
-| `udp_max_payload_ports` | `[27960, 27965]` | `[27960, 27965]` | First and last port of the size limit. Other ports are not affected. |
+| `udp_max_payload_ports` | `[27960, 27975]` | `[27960, 27975]` | First and last port of the size limit. Other ports are not affected. |
 | `smart_global_enabled` | `true` | `true` | Bans are made only while the whole server is under load. |
 | `global_mbps_limit` | `10.0` | `3.0` | Total traffic that opens the global gate. A player sends about 0.1 Mbps, so 20 players make about 2 Mbps and stay below it. |
 | `global_pps_limit` | `0` | `0` | The global gate uses Mbps only. |
@@ -231,7 +231,7 @@ An inbound IPv4 packet passes the checks in this order:
 
 1. **Whitelist** — passes at once, uncounted.
 2. **Active ban** — dropped.
-3. **Size limit** — a UDP packet to ports 27960–27965 with more than 800 bytes of data is
+3. **Size limit** — a UDP packet to ports 27960–27975 with more than 800 bytes of data is
    dropped, unless it is a Quake connection request.
 4. Everything else passes and is counted. Once per second the daemon uses these counters to
    decide who to ban.
@@ -439,11 +439,11 @@ clients send only small packets, large ones can be dropped at once:
 ```json
 {
   "udp_max_payload": 800,
-  "udp_max_payload_ports": [27960, 27965]
+  "udp_max_payload_ports": [27960, 27975]
 }
 ```
 
-UDP packets to ports 27960–27965 with more than 800 bytes of payload are then dropped by
+UDP packets to ports 27960–27975 with more than 800 bytes of payload are then dropped by
 the XDP program itself, from the first one on. `0`, the default, switches the rule off.
 
 - The value must be above what clients really send. During a day on a Quake Live server
