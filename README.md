@@ -182,6 +182,10 @@ A configuration for a Quake Live server with game ports 27960–27965,
     "YOUR_SSH_IP"
   ],
 
+  "monitor_gid": null,
+  "monitor_unban": false,
+  "monitor_config": false,
+
   "dry_run": false
 }
 ```
@@ -217,8 +221,9 @@ the table below, and an update keeps whatever is in the file.
 | `dry_run` | `false` | `false` | `true` only logs what would be banned and also switches the size limit off. |
 
 The optional `monitor_gid`, `monitor_unban` and `monitor_config` give a monitoring panel
-access to the statistics, to removing bans and to the limits. They do not affect the
-filtering by themselves and are described in [Local monitoring](#local-monitoring).
+access to the statistics, to removing bans and to the limits. They are off by default and in
+the example above, do not affect the filtering by themselves and are described in
+[Local monitoring](#local-monitoring).
 
 ### How the rules share the work
 
