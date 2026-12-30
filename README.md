@@ -44,6 +44,8 @@ IPv6 is passed through without filtering in this version — see
   - total traffic above `global_mbps_limit` / `global_pps_limit`;
   - bans IPs that stay above `smart_ban_min_mbps` / `smart_ban_min_pps` for
     `smart_ban_min_ticks` measurements in a row.
+- Optional [limit on the size of UDP packets](#limit-on-the-size-of-udp-packets): large
+  packets to the chosen ports are dropped from the first one on, without a ban.
 - Optional direct per-IP limit via `per_ip_mbps_limit` / `per_ip_pps_limit`
   ([details](#direct-per-ip-limit)).
 - Temporary bans with automatic unban, and a command to
@@ -56,8 +58,9 @@ IPv6 is passed through without filtering in this version — see
 The fast path and the policy are split:
 
 - The **XDP program** ([`src/xdp_rate_limit.bpf.c`](src/xdp_rate_limit.bpf.c))
-  only counts bytes/packets and drops sources listed in the blacklist map. It is
-  loaded and its maps are pinned by the **loader**
+  only counts bytes/packets and drops sources listed in the blacklist map and, if the
+  size limit is on, oversized UDP packets. It is loaded and its maps are pinned by the
+  **loader**
   ([`src/xdp_loader.c`](src/xdp_loader.c)).
 - The **Python daemon** ([`src/xdp_rate_daemon.py`](src/xdp_rate_daemon.py)) reads
   the pinned maps every `interval_seconds`, computes rates, and decides who to ban.
@@ -100,6 +103,10 @@ The installer copies a default [`etc/config.json`](etc/config.json) to
 adds that IP to the whitelist automatically. Always double-check the whitelist —
 see [Important notes](#important-notes).
 
+The default limits are deliberately mild and the size limit is off. For protection
+against distributed attacks, set the
+[recommended configuration](#recommended-configuration) after the installation.
+
 ## Update
 
 The installer checks the configuration and fills in missing defaults. Existing
@@ -137,12 +144,17 @@ sudo systemctl restart xdp-rate-limit@eth0
 sudo nano /etc/xdp-rate-limit/config.json
 ```
 
-Recommended for a game server or any service with many light clients — global
-threshold 3 Mbps, ban IPs from 0.25 Mbps or 350 pps:
+### Recommended configuration
+
+A configuration for a Quake Live server with game ports 27960–27965,
+[tested by real attacks](#results-on-real-attacks):
 
 ```json
 {
   "interval_seconds": 1.0,
+
+  "udp_max_payload": 800,
+  "udp_max_payload_ports": [27960, 27965],
 
   "smart_global_enabled": true,
   "global_mbps_limit": 3.0,
@@ -159,6 +171,11 @@ threshold 3 Mbps, ban IPs from 0.25 Mbps or 350 pps:
   "ban_seconds": 3000,
   "extend_ban_on_repeat": true,
   "max_bans_per_tick": 1000,
+  "max_scan_entries": 262144,
+
+  "log_top_n": 10,
+  "summary_log_interval_seconds": 10,
+  "idle_summary_log_interval_seconds": 300,
 
   "whitelist": [
     "127.0.0.1",
@@ -169,10 +186,92 @@ threshold 3 Mbps, ban IPs from 0.25 Mbps or 350 pps:
 }
 ```
 
-These values assume a normal client sends about 0.1 Mbps / 130 pps. They are aimed at
-distributed attacks, where thousands of sources send only 0.3–1 Mbps each and a
-threshold of several Mbps lets most of them through. Measure your own clients first
-(see [Choosing values](#choosing-values)) and keep in mind:
+`udp_max_payload` and its ports are specific to Quake Live. For another service with many
+light clients, measure the packets first or set `udp_max_payload` to `0`, the rest applies
+as it is.
+
+The installer does not set these values: a new installation gets the milder defaults from
+the table below, and an update keeps whatever is in the file.
+
+### What each setting does
+
+| Setting | Default | Here | Effect and reason |
+| --- | --- | --- | --- |
+| `interval_seconds` | `1.0` | `1.0` | Rates are measured and bans are made once per second. |
+| `udp_max_payload` | `0` (off) | `800` | UDP packets with more than 800 bytes of data are dropped at once, without a ban. Players' packets have at most 465 bytes, those of large-packet floods 900–1400. |
+| `udp_max_payload_ports` | `[27960, 27965]` | `[27960, 27965]` | First and last port of the size limit. Other ports are not affected. |
+| `smart_global_enabled` | `true` | `true` | Bans are made only while the whole server is under load. |
+| `global_mbps_limit` | `10.0` | `3.0` | Total traffic that opens the global gate. A player sends about 0.1 Mbps, so 20 players make about 2 Mbps and stay below it. |
+| `global_pps_limit` | `0` | `0` | The global gate uses Mbps only. |
+| `smart_ban_min_mbps` | `3.0` | `0.25` | Per-source gate, about 2.5 times the traffic of a player. In a distributed attack each source sends only 0.3–1 Mbps, and the default would let them through. |
+| `smart_ban_min_pps` | `0` (off) | `350` | The same gate in packets, a player sends about 130 pps. It catches floods of small packets, whose sources may stay below 0.25 Mbps. Either gate is enough. |
+| `smart_ban_min_ticks` | `3` | `3` | A source must stay above its gate for three measurements in a row. Spares players whose connection comes back with a burst. |
+| `smart_ban_urgent_factor` | `20` | `20` | From 20 × 3 = 60 Mbps of total traffic one measurement is enough. |
+| `per_ip_mbps_limit`, `per_ip_pps_limit` | `0` | `0` | The [direct limit](#direct-per-ip-limit), which bans without the global gate, is off. |
+| `ban_seconds` | `300` | `3000` | A ban lasts 50 minutes. The attacks lasted about 10 minutes, and a second wave that follows soon meets the bans of the first. |
+| `extend_ban_on_repeat` | `true` | `true` | Matters little: packets of a banned source are not measured, so its ban runs out on time, and if the flood goes on, the source is banned again. |
+| `max_bans_per_tick` | `50` | `1000` | Hundreds of sources can be banned in one measurement, not 50 per second. |
+| `max_scan_entries` | `262144` | `262144` | How many sources one measurement reads at most, equal to the size of the map. |
+| `log_top_n`, `summary_log_interval_seconds`, `idle_summary_log_interval_seconds` | `10`, `10`, `300` | same | Only the [log](#logs): ten top sources, a summary every 10 seconds under load and every 5 minutes when idle. |
+| `whitelist` | `127.0.0.1` | plus admin addresses | These addresses skip every check, are not counted and are never banned. |
+| `dry_run` | `false` | `false` | `true` only logs what would be banned and also switches the size limit off. |
+
+The optional `monitor_gid`, `monitor_unban` and `monitor_config` give a monitoring panel
+access to the statistics, to removing bans and to the limits. They do not affect the
+filtering by themselves and are described in [Local monitoring](#local-monitoring).
+
+### How the rules share the work
+
+An inbound IPv4 packet passes the checks in this order:
+
+1. **Whitelist** — passes at once, uncounted.
+2. **Active ban** — dropped.
+3. **Size limit** — a UDP packet to ports 27960–27965 with more than 800 bytes of data is
+   dropped, unless it is a Quake connection request.
+4. Everything else passes and is counted. Once per second the daemon uses these counters to
+   decide who to ban.
+
+So each kind of traffic meets its own rule:
+
+- **A flood of large packets** is stopped by the size limit from the first packet on. It is
+  dropped before it is counted, so the global gate stays closed, nobody is banned, and
+  players are at no risk of a ban. `active_bans=0` in the log during such an attack is
+  normal.
+- **A flood of small packets** passes the size limit, opens the global gate, and its sources
+  are banned: after three measurements, or after one from 60 Mbps on.
+- **Players** stay below both gates. While the total is below 3 Mbps, nobody is banned, not
+  even a source above its own gate.
+
+### Results on real attacks
+
+From the filter log. Rates come from the summaries written every 10 seconds, so shorter
+peaks are not included:
+
+| | Large packets | Small packets |
+| --- | --- | --- |
+| Attacks | 17, most of them about 10 minutes long | 4 |
+| Average frame | about 1190 bytes | 60–95 bytes |
+| Dropped, at most | 570–810 Mbps, 60–85 thousand pps | 60–210 Mbps, 125–395 thousand pps |
+| Passed, at most, players included | 0.5–2.3 Mbps | 7–22 Mbps |
+| Stopped by | the size limit | bans |
+| Banned sources | 0 | about 1300 in total |
+
+- Three of the small-packet floods began with no active bans. Most of their sources were
+  banned within 2–4 seconds of the first ban, and the traffic that passed fell from
+  10–32 Mbps to 2–4 Mbps in 20–40 seconds. Later it rose again for short periods as new
+  sources joined.
+- The fourth followed the third within minutes. About 370 bans were still active and
+  stopped part of it at once.
+- In two of the small-packet floods about 16% and 35% of the sources banned in the first
+  minute were below 0.25 Mbps, so only `smart_ban_min_pps` caught them.
+- The filter cannot help when the link itself is full. One of the large-packet attacks
+  reached about 1250 Mbps in its first second, and most of the players' packets were lost in
+  that second, probably before they reached the server.
+
+### What to keep in mind
+
+The values assume a normal client sends about 0.1 Mbps / 130 pps. Measure your own clients
+first (see [Choosing values](#choosing-values)):
 
 - Several clients behind one IP (NAT) add up: with a 350 pps gate, three such clients
   can be banned while the global gate is open.
@@ -190,8 +289,9 @@ threshold of several Mbps lets most of them through. Measure your own clients fi
   and easily exceed these limits. Whitelist those hosts, or
   [pause the filter](#stop--uninstall-from-an-interface) while downloading.
 
-Milder profile, for services whose clients send a lot — global threshold 10 Mbps, ban
-IPs from 5 Mbps:
+### Milder profile
+
+For services whose clients send a lot — global threshold 10 Mbps, ban IPs from 5 Mbps:
 
 ```json
 {
@@ -203,6 +303,8 @@ IPs from 5 Mbps:
   "whitelist": ["127.0.0.1", "YOUR_SSH_IP"]
 }
 ```
+
+### Applying changes
 
 Before applying, check that the JSON is valid — otherwise the daemon keeps the
 old config and logs `Config reload failed`:
@@ -218,6 +320,10 @@ log). The whitelist is re-synced automatically too. Force a restart if you want:
 ```bash
 sudo systemctl restart xdp-rate-limit@eth0
 ```
+
+The `Config loaded` line shows the thresholds of the bans but not the size limit. If the
+loaded XDP program is too old for that limit, the log has the warning
+`udp_max_payload has no effect`, and `install.sh` has to be run again.
 
 ## Smart mode
 
@@ -268,7 +374,7 @@ Mbps is used for the global gate. A limit triggers when the measured value is
 | `smart_ban_min_ticks` | How many measurements in a row a source must stay above the per-source gate. `1` bans at once and is used when the key is missing; new installs get `3`. |
 | `smart_ban_urgent_factor` | The wait of `smart_ban_min_ticks` is skipped when the interface total is at least this many times its global limit. `20` by default, `0` always waits. |
 | `ban_seconds` | Ban duration; `0` = permanent until [removed](#viewing-and-removing-bans). |
-| `extend_ban_on_repeat` | If `true`, a still-offending IP has its ban extended instead of left to expire. |
+| `extend_ban_on_repeat` | If `true`, the ban of an IP that is measured above the limits again is extended. Packets of a banned IP are not measured, so in practice a ban expires on time and a still-offending IP is banned anew. |
 | `max_bans_per_tick` | Safety cap on how many IPs can be banned per interval. |
 | `interval_seconds` | Measurement/decision interval. |
 
@@ -338,6 +444,10 @@ the XDP program itself, from the first one on. `0`, the default, switches the ru
 - The value must be above what clients really send. During a day on a Quake Live server
   the packets of about 90 players had at most 465 bytes during play, those of three
   floods 900–1400. Measure other games first.
+- The one exception that day were 237 packets of 1357 bytes from a single address. Short
+  bursts of 1250 or 1357 bytes still arrive now and then and show up as small peaks of
+  `dropped=`. Their contents were not examined, and no effect on the game was noticed.
+  Voice chat was not tested separately.
 - Quake connection requests (`FF FF FF FF` followed by `connect`) pass at any size,
   because the Steam ticket in them can be large. They are counted and can lead to a ban
   like any other traffic.
@@ -346,7 +456,8 @@ the XDP program itself, from the first one on. `0`, the default, switches the ru
   monitoring panel has them separately too.
 - Whitelisted sources are not limited. Fragments after the first have no port and are
   left to the ban rules. Under `dry_run` nothing is dropped.
-- Floods of small packets are not affected, they are left to the ban rules.
+- Floods of small packets are not affected, they are left to the ban rules. How both rules
+  did in practice is shown in [Results on real attacks](#results-on-real-attacks).
 - The rule saves the host, not the link: traffic that fills the channel of the provider
   is lost before it reaches the server.
 
@@ -661,20 +772,24 @@ Keep in mind:
 
 ## Limitations & threat model
 
-This tool targets "noisy neighbours" and moderate spikes from a small number of
-real sources. What it does **not** do:
+The ban rules target real sources that send clearly more than an ordinary client, from a
+few "noisy neighbours" to distributed attacks from hundreds of addresses. The
+[size limit](#limit-on-the-size-of-udp-packets) stops large UDP packets whatever their
+source. What the filter does **not** do:
 
 1. **Source-IP spoofing / volumetric floods.** `stats_map` is a per-CPU LRU hash.
    Under a flood from randomized spoofed addresses, entries are evicted (LRU) and
    recreated from zero, so no single IP ever accumulates enough delta to hit the
    ban threshold. This is inherent to "account by source IP": against a classic
-   spoofed flood it is blind. Use an upstream scrubber / BGP blackhole / stateful
-   protection instead.
+   spoofed flood it is blind, except for the packets the size limit drops. A flood that
+   fills the link does its harm before the server. Use an upstream scrubber / BGP
+   blackhole / stateful protection instead.
 2. **IPv6 is passed through entirely** — no accounting, no bans. An IPv6 attacker
    bypasses the filter. If you don't need IPv6, block it separately at the firewall.
-3. **Reaction is not instant.** A ban is issued from the per-interval delta
-   (`~1 s`), and a brand-new IP is only caught on its second tick. Micro-bursts
-   shorter than the interval slip through.
+3. **Bans are not instant.** Only the size limit works from the first packet. A ban is issued from the per-interval delta
+   (`~1 s`), a brand-new IP is only measured from its second tick, and with
+   `smart_ban_min_ticks: 3` a source below the urgent threshold needs three measurements.
+   Micro-bursts shorter than the interval slip through.
 4. **Blacklist capacity** — `blacklist_map` holds 262144 entries. On overflow the
    daemon logs an error and stops adding new bans (existing ones keep working).
 5. **Mbps is measured at XDP ingress** — close to, but not identical to, your
