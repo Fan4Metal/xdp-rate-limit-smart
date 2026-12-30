@@ -842,9 +842,11 @@ a crash. The export does no additional BPF map traversal and changes no ban poli
 
 To let the same group remove bans, also set `"monitor_unban": true`. It is off by
 default. The daemon then listens on the local socket `/run/xdp-rate-monitor/IFACE.sock`
-(mode 0660) for datagrams of the form `unban 203.0.113.5`. Whoever can write to it can
-lift any ban, but cannot ban, change limits or the whitelist, or stop the filter. A
-source that still exceeds the limits is banned again. Every removal is logged.
+(mode 0660) for datagrams of the form `unban 203.0.113.5`, or `unban all` to lift every
+ban at once. Whoever can write to it can lift any ban, but cannot ban, change limits or
+the whitelist, or stop the filter. A source that still exceeds the limits is banned
+again. Every removal is logged, `unban all` as one line with the number of addresses.
+The snapshot confirms it in `cleared`: [Unix time, number of bans], null before the first one.
 
 `"monitor_config": true`, also off by default, lets the group tune the filter through the
 same socket. Whoever can write to it can then weaken the protection, so enable it only for

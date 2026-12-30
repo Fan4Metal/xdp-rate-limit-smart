@@ -28,7 +28,7 @@ class ExportTests(unittest.TestCase):
         d.prev_ip = {}
         d.last_export_error = None
         d.monitor_path = None
-        d.pause_ends_ns = d.pause_until = None
+        d.pause_ends_ns = d.pause_until = d.cleared = None
         d.config_path = self.directory / "config.json"
         d.config_mtime = 0
         d.sync_whitelist = d.sync_udp_limit = lambda: None
@@ -99,6 +99,20 @@ class ExportTests(unittest.TestCase):
                          ["UNBAN 192.0.2.1 (requested by the monitoring panel)"])
         self.assertEqual((list(d.known_bans), list(d.blacklist), d.ban_info), ([second], [second], {}))
         self.assertFalse(d.config_path.exists())
+        self.publish()
+        self.assertIsNone(json.loads(self.path.read_bytes())["cleared"])
+        d.known_bans[first] = d.blacklist[first] = 0
+        d.ban_info = {first: (5.0, "smart-global", 1, 1)}
+        self.assertEqual(self.ask(b"unban ALL", b"unban all x", b"unban all"),
+                         ["UNBAN all, 2 addresses (requested by the monitoring panel)"])
+        self.assertEqual((d.known_bans, d.blacklist, d.ban_info), ({}, {}, {}))
+        self.publish()
+        data = json.loads(self.path.read_bytes())
+        self.assertEqual((data["bans"], data["banned_ips"], data["cleared"][1]), (0, [], 2))
+        self.assertAlmostEqual(data["cleared"][0], time.time(), delta=2)
+        # Without bans the request is confirmed as well.
+        self.ask(b"unban all")
+        self.assertEqual(d.cleared[1], 0)
         d.config.monitor_gid = None
         d.serve_requests(self.directory)
         self.assertFalse(sock.exists())
@@ -126,7 +140,7 @@ class ExportTests(unittest.TestCase):
             log = self.ask(request)
             self.assertEqual(len(log), 1, request)
             self.assertIn("rejected", log[0], request)
-        self.assertEqual(self.ask(b"unban 192.0.2.1"), [])
+        self.assertEqual(self.ask(b"unban 192.0.2.1", b"unban all"), [])
         self.assertEqual(d.config_path.read_bytes(), before)
 
         # One change per tick, the next request waits.

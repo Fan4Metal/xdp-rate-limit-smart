@@ -507,6 +507,8 @@ class XdpRateDaemon:
         # Kept in memory only: a restarted daemon always protects.
         self.pause_ends_ns: Optional[int] = None
         self.pause_until: Optional[float] = None
+        # When the panel last removed every ban, and how many there were.
+        self.cleared: Optional[Tuple[float, int]] = None
         self.reload_config(force=True)
         self.load_existing_bans()
 
@@ -844,6 +846,9 @@ class XdpRateDaemon:
         return False
 
     def handle_unban(self, ip: str) -> None:
+        if ip == "all":
+            self.unban_all()
+            return
         try:
             key = ipaddress.IPv4Address(ip).packed
         except ValueError:
@@ -852,6 +857,15 @@ class XdpRateDaemon:
             self.blacklist.delete(key)
             self.forget_ban(key)
             LOG.info("UNBAN %s (requested by the monitoring panel)", ip)
+
+    def unban_all(self) -> None:
+        keys = list(self.known_bans)
+        for key in keys:
+            self.blacklist.delete(key)
+            self.forget_ban(key)
+        self.cleared = round(time.time(), 1), len(keys)
+        # One line: a large attack leaves thousands of bans, each logged when it was made.
+        LOG.warning("UNBAN all, %d addresses (requested by the monitoring panel)", len(keys))
 
     def handle_pause(self, argument: str) -> None:
         """Stop making new bans for some seconds, 0 = protect again. Active bans stay."""
@@ -925,7 +939,7 @@ class XdpRateDaemon:
                 "drop_oversize": oversize,
                 "dry_run": self.config.dry_run, "bans": len(self.known_bans),
                 "banned": self.banned(time.monotonic_ns()), "banned_ips": self.banned_ips(),
-                "unban": self.control is not None and self.config.monitor_unban,
+                "unban": self.control is not None and self.config.monitor_unban, "cleared": self.cleared,
                 "config": self.control is not None and self.config.monitor_config,
                 "settings": self.panel_settings(), "limits": PANEL_LIMITS, "paused_until": self.pause_until,
                 "new_bans": bans_done, "active_sources": len(rates),
