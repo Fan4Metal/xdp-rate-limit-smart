@@ -213,6 +213,33 @@ static int detach_if_ours(int ifindex, const char *pin_dir, bool force)
     return 0;
 }
 
+// The per-source counters exist once per possible CPU. Some hypervisors announce 64 or
+// more of them to a guest with one core, and the table would take a third of its memory.
+// Halve it until it fits into 1/16 of the memory.
+static void fit_stats_map(struct bpf_object *obj)
+{
+    struct bpf_map *map = bpf_object__find_map_by_name(obj, "stats_map");
+    long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGESIZE);
+    int cpus = libbpf_num_possible_cpus();
+    if (!map || pages <= 0 || page <= 0 || cpus <= 0)
+        return;
+
+    // About 80 bytes for the element itself, its pointer and its place in the list.
+    __u64 element = 80 + (__u64)bpf_map__value_size(map) * cpus;
+    __u64 budget = (__u64)pages * page / 16;
+    __u32 full = bpf_map__max_entries(map), entries = full;
+    while (entries > 4096 && entries * element > budget)
+        entries /= 2;
+    if (entries == full)
+        return;
+    int ret = bpf_map__set_max_entries(map, entries);
+    if (ret)
+        fprintf(stderr, "Failed to make stats_map smaller: %s\n", strerror(-ret));
+    else
+        printf("stats_map: %u sources instead of %u, there are %d possible CPUs and %llu MB of memory.\n",
+               entries, full, cpus, (unsigned long long)pages * page >> 20);
+}
+
 static int load_prog(const char *iface, const char *obj_path, const char *pin_dir, const char *mode)
 {
     int ret;
@@ -236,6 +263,8 @@ static int load_prog(const char *iface, const char *obj_path, const char *pin_di
         fprintf(stderr, "Failed to open BPF object: %s\n", obj_path);
         return 1;
     }
+
+    fit_stats_map(obj);
 
     ret = bpf_object__load(obj);
     if (ret) {

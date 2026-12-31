@@ -169,7 +169,9 @@ subcommands. It is the only component that touches the XDP attachment itself.
 
 **`load IFACE OBJ PIN_DIR [auto|native|generic]`**
 
-1. Raise `RLIMIT_MEMLOCK` (BPF maps are locked memory).
+1. Raise `RLIMIT_MEMLOCK` (BPF maps are locked memory). Make `stats_map` smaller if it would
+   take more than 1/16 of the memory: it has a value per *possible* CPU, and some hypervisors
+   announce 64 of them to a guest with one core.
 2. `bpf_object__open_file` + `bpf_object__load` the compiled `.bpf.o`.
 3. Find the program by name `xdp_rate_limiter`.
 4. **Self-heal:** detach any leftover instance of *our own* program first, so an

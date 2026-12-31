@@ -75,7 +75,8 @@ the wrapper ([`src/xdp-rate-limit-wrapper`](src/xdp-rate-limit-wrapper)).
 
 ## Requirements
 
-- Linux kernel ≥ 4.10 (needed for `LRU_PERCPU_HASH`; any current Ubuntu qualifies).
+- Linux kernel ≥ 4.10 (needed for `LRU_PERCPU_HASH`; any current Ubuntu qualifies) and
+  libbpf ≥ 0.8: Ubuntu 24.04, Debian 12 or newer.
 - Root privileges and a mountable bpffs at `/sys/fs/bpf`.
 - Build toolchain (installed automatically by [`install.sh`](install.sh)):
   `clang`, `llvm`, `gcc`, `make`, `libbpf-dev`, `libelf-dev`, `zlib1g-dev`,
@@ -215,7 +216,7 @@ the table below, and an update keeps whatever is in the file.
 | `ban_seconds` | `300` | `3000` | A ban lasts 50 minutes. The attacks lasted about 10 minutes, and a second wave that follows soon meets the bans of the first. |
 | `extend_ban_on_repeat` | `true` | `true` | Matters little: packets of a banned source are not measured, so its ban runs out on time, and if the flood goes on, the source is banned again. |
 | `max_bans_per_tick` | `50` | `1000` | Hundreds of sources can be banned in one measurement, not 50 per second. |
-| `max_scan_entries` | `262144` | `262144` | How many sources one measurement reads at most, equal to the size of the map. |
+| `max_scan_entries` | `262144` | `262144` | How many sources one measurement reads at most, equal to the size of the map (a [host with little memory](#limitations--threat-model) gets a smaller one). |
 | `log_top_n`, `summary_log_interval_seconds`, `idle_summary_log_interval_seconds` | `10`, `10`, `300` | same | Only the [log](#logs): ten top sources, a summary every 10 seconds under load and every 5 minutes when idle. |
 | `whitelist` | `127.0.0.1` | plus admin addresses | These addresses skip every check, are not counted and are never banned. |
 | `dry_run` | `false` | `false` | `true` only logs what would be banned and also switches the size limit off. |
@@ -797,6 +798,8 @@ source. What the filter does **not** do:
    Micro-bursts shorter than the interval slip through.
 4. **Blacklist capacity** — `blacklist_map` holds 262144 entries. On overflow the
    daemon logs an error and stops adding new bans (existing ones keep working).
+   `stats_map` counts as many sources, or fewer if it would take more than 1/16 of the
+   memory: 32768 on a host with 868 MB and 64 possible CPUs. The journal tells the number.
 5. **Mbps is measured at XDP ingress** — close to, but not identical to, your
    provider's numbers.
 
